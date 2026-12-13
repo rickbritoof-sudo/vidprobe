@@ -20,6 +20,7 @@ import argparse
 import array
 import hashlib
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -42,6 +43,18 @@ FADE_MAX_SCENE = 0.10 # a fade cannot contain a cut
 FADE_FLOOR = 1.5      # mean |dY| inside the window: must be alive, not frozen
 FADE_TOLERANCE = 22.0 # luma units a fade may wander off the straight line
 FADE_SMOOTH_MAX = 45.0 # largest single-frame luma step allowed inside a fade
+
+# The original frame decides time. Rounding a frame-to-second conversion
+# lands the mark a frame late (83/30 = 2.766666, but 2.767 is frame 84).
+TIME_DECIMALS = 6        # truncate to this many places, never round
+
+# A local change can be real content even when the global median stays low:
+# a picture-in-picture, a punch-in, an inset. Reported as SUSPECT, never as a
+# cut -- the point is to make the agent open those frames.
+LOCAL_TILE = 11.0        # median of one 4x4 tile must exceed this
+LOCAL_SUSPECT = 11.0     # per-frame local signal to enter a suspect run
+SUSPECT_MIN = 6          # frames: same tile must stay hot before it is named
+PROBE_RADIUS = 3         # frames either side of every mark, read consecutively
 
 # --- contact sheet geometry ---------------------------------------------
 GRID_COLS = 7
@@ -86,6 +99,17 @@ def run(cmd: list[str], cwd: Path | None = None) -> bytes:
         tail = r.stderr.decode("utf-8", "replace").strip().splitlines()[-8:]
         raise ToolError("\n".join(tail) or f"exit {r.returncode}: {cmd[0]}")
     return r.stdout
+
+
+def frame_time(frame: int, fps: float, decimals: int = TIME_DECIMALS) -> float:
+    """Seconds of a frame, truncated toward zero.
+
+    Rounding is wrong here: at 30 fps, frame 83 is 2.766666 s. Writing
+    2.767 places the mark on frame 84. An editable project or an observation
+    quoted to another agent must not drift a frame.
+    """
+    scale = 10 ** decimals
+    return math.floor(frame / fps * scale) / scale
 
 
 def require_tools() -> None:
@@ -144,6 +168,10 @@ def probe(path: Path) -> dict:
 
     num, den = video["r_frame_rate"].split("/")
     fps = float(num) / float(den)
+    # NTSC stays a fraction. 29.97 is a rounded label and accumulates a
+    # one-frame error over a long film; 30000/1001 does not.
+    fps_fraction = f"{int(num)}/{int(den)}" if "/" in video["r_frame_rate"] \
+        else str(int(fps))
     duration = float(j["format"].get("duration") or 0.0)
     frames = int(video.get("nb_frames") or 0)
     if frames <= 0:
@@ -154,8 +182,10 @@ def probe(path: Path) -> dict:
         "sha256": sha256(path),
         "bytes": path.stat().st_size,
         "fps": fps,
+        "fps_fraction": fps_fraction,
         "frames": frames,
         "duration": duration,
+        "duration_from_frames": frame_time(frames, fps),
         "width": int(video["width"]),
         "height": int(video["height"]),
         "codec": video.get("codec_name"),
@@ -222,17 +252,17 @@ def frame_stats(path: Path, work: Path) -> list[dict]:
     return _parse_meta(meta.read_text(encoding="utf-8", errors="replace"))
 
 
-def median_diffs(path: Path, meta: dict) -> list[float]:
-    """Median absolute frame difference, per frame.
+def median_diffs(path: Path, meta: dict) -> tuple[list[float], list[float], list[int]]:
+    """Median absolute frame difference, per frame, plus a local signal.
 
-    The median is the whole point. A hand crossing the frame moves a small
-    share of the pixels: the mean difference jumps, the median barely moves.
-    A cut changes every pixel: both jump. Measured on this footage, a camera
-    pan scored MAE 25-31 while its median stayed at 3-6.
+    The global median is the cut detector: a hand moving across a close-up
+    changes a small share of the pixels and leaves it unmoved. That same
+    property hides a real change -- a picture-in-picture, a punch-in, an
+    inset -- which alters one tile without moving the global median. So the
+    64 px frame is also split into 4x4 tiles; the hottest tile is reported
+    separately as `local` and must never be promoted to a cut on its own.
 
-    Computed downscaled to 64 px wide in pure Python -- no numpy, and the
-    result does not depend on any library's resize implementation beyond
-    ffmpeg's own swscale.
+    Returns (median, local, tile_id). No numpy; swscale does the downscale.
     """
     tw = 64
     th = max(2, int(round(tw * meta["height"] / meta["width"] / 2)) * 2)
@@ -241,7 +271,14 @@ def median_diffs(path: Path, meta: dict) -> list[float]:
                "-f", "rawvideo", "-pix_fmt", "gray", "-"])
     cell = tw * th
     n = len(raw) // cell
-    out: list[float] = [0.0]
+    tx = [i * tw // 4 for i in range(5)]
+    ty = [i * th // 4 for i in range(5)]
+    tiles = [(tx[x], ty[y], tx[x + 1], ty[y + 1])
+             for y in range(4) for x in range(4)]
+
+    median: list[float] = [0.0]
+    local: list[float] = [0.0]
+    tile_id: list[int] = [-1]
     prev = raw[0:cell]
     from operator import sub
     for i in range(1, n):
@@ -249,10 +286,23 @@ def median_diffs(path: Path, meta: dict) -> list[float]:
         if len(cur) < cell:
             break
         d = list(map(abs, map(sub, cur, prev)))
-        d.sort()
-        out.append(float(d[len(d) // 2]))
+        s = sorted(d)
+        median.append(float(s[len(s) // 2]))
+
+        best, best_tile = 0.0, -1
+        for ti, (x0, y0, x1, y1) in enumerate(tiles):
+            vals: list[int] = []
+            for yy in range(y0, y1):
+                off = yy * tw
+                vals.extend(d[off + x0:off + x1])
+            vals.sort()
+            m = float(vals[len(vals) // 2])
+            if m > best:
+                best, best_tile = m, ti
+        local.append(best)
+        tile_id.append(best_tile)
         prev = cur
-    return out
+    return median, local, tile_id
 
 
 # --- 3. segmentation -----------------------------------------------------
@@ -265,7 +315,9 @@ def _median(v: list[float], a: int, b: int) -> float:
 def segment(fps: float, n_frames: int,
             scenes: list[tuple[int, float]],
             stats: list[dict],
-            medians: list[float]) -> dict:
+            medians: list[float],
+            local: list[float] | None = None,
+            tile_ids: list[int] | None = None) -> dict:
     """Cut + fade detection.
 
     A cut is decided by the MEDIAN frame difference, not the mean and not
@@ -307,6 +359,40 @@ def segment(fps: float, n_frames: int,
         cuts.append({"frame": f, "median": round(md[f], 1),
                      "scene": round(score_at.get(f, 0.0), 3),
                      "kind": kind})
+
+    # --- suspects: a tile changes and stays changed while the global median
+    # does not move. A hand crosses tiles; a picture-in-picture or a punch-in
+    # stays in one. Never a cut -- an instruction to open the frames.
+    suspects: list[dict] = []
+    loc = local or []
+    tids = tile_ids or []
+    if loc and tids:
+        run_start = -1
+        run_tile = -1
+        run_peak = 0.0
+
+        def close_run(end: int) -> None:
+            if run_start >= 0 and end - run_start >= SUSPECT_MIN:
+                mid = (run_start + end) // 2
+                if any(abs(mid - c["frame"]) <= MERGE_GAP for c in cuts):
+                    return
+                suspects.append({"frame": mid, "start": run_start,
+                                 "end": end, "tile": run_tile,
+                                 "local": round(run_peak, 1),
+                                 "median": round(md[min(mid, len(md) - 1)], 1)})
+
+        for f in range(1, min(n_frames, len(loc), len(tids))):
+            t = tids[f]
+            hot_tile = loc[f] > LOCAL_SUSPECT and t >= 0
+            if hot_tile and t == run_tile:
+                run_peak = max(run_peak, loc[f])
+            else:
+                close_run(f)
+                if hot_tile:
+                    run_start, run_tile, run_peak = f, t, loc[f]
+                else:
+                    run_start, run_tile, run_peak = -1, -1, 0.0
+        close_run(min(n_frames, len(loc)))
 
     # --- fades: accumulated luma drift with no cut inside the window
     cut_frames = {c["frame"] for c in cuts}
@@ -359,9 +445,9 @@ def segment(fps: float, n_frames: int,
             kind = f"fade {kind[4:]}"
         scenes_out.append({
             "n": idx + 1,
-            "start": round(a / fps, 2),
-            "end": round(b / fps, 2),
-            "dur": round((b - a) / fps, 2),
+            "start": frame_time(a, fps),
+            "end": frame_time(b, fps),
+            "dur": frame_time(b - a, fps),
             "frames": [a, b],
             "origin": kind,
         })
@@ -369,6 +455,7 @@ def segment(fps: float, n_frames: int,
     return {
         "cuts": cuts,
         "fades": fades,
+        "suspects": suspects,
         "scenes": scenes_out,
         # two different numbers, both true: how many frames crossed the
         # threshold, and how many of those clusters were neither a cut nor a
@@ -414,20 +501,23 @@ def _draw_label(cell: bytearray, x: int, y: int, text: str, w: int) -> None:
         cx += 6 * LABEL
 
 
-def contact_sheet(path: Path, frames: list[int], out: Path,
-                  work: Path, cell_w: int = GRID_W, cell_h: int = GRID_H,
-                  cols: int = GRID_COLS) -> Path:
-    """One JPEG, N cells, each cell stamped with its source frame number."""
+def _extract_cells(path: Path, frames: list[int], work: Path,
+                   cell_w: int = GRID_W, cell_h: int = GRID_H) -> bytes:
+    """Decode the requested frames once, in order, into raw RGB24 cells."""
     if not frames:
         raise ToolError("no frames requested")
     expr = "+".join(f"eq(n\\,{f})" for f in frames)
     vf = (f"select='{expr}'"
           f",scale={cell_w}:{cell_h}:force_original_aspect_ratio=decrease"
           f",pad={cell_w}:{cell_h}:(ow-iw)/2:(oh-ih)/2")
-    raw = run([FFMPEG, "-hide_banner", "-loglevel", "error", "-i", str(path),
-               "-vf", vf, *fps_mode_args(),
-               "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+    return run([FFMPEG, "-hide_banner", "-loglevel", "error", "-i", str(path),
+                "-vf", vf, *fps_mode_args(),
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
 
+
+def _paint_sheet(raw: bytes, frames: list[int], out: Path, work: Path,
+                 cell_w: int = GRID_W, cell_h: int = GRID_H,
+                 cols: int = GRID_COLS) -> Path:
     cell_bytes = cell_w * cell_h * 3
     got = len(raw) // cell_bytes
     if got < len(frames):
@@ -455,6 +545,43 @@ def contact_sheet(path: Path, frames: list[int], out: Path,
          "-y", "-q:v", "3", str(out)])
     ppm.unlink(missing_ok=True)
     return out
+
+
+def contact_sheet(path: Path, frames: list[int], out: Path,
+                  work: Path, cell_w: int = GRID_W, cell_h: int = GRID_H,
+                  cols: int = GRID_COLS) -> Path:
+    """One JPEG, N cells, each cell stamped with its source frame number."""
+    raw = _extract_cells(path, frames, work, cell_w, cell_h)
+    return _paint_sheet(raw, frames, out, work, cell_w, cell_h, cols)
+
+
+def contact_sheets_batch(path: Path, groups: list[list[int]],
+                         outs: list[Path], work: Path,
+                         cell_w: int = GRID_W, cell_h: int = GRID_H,
+                         cols: int = GRID_COLS) -> list[Path]:
+    """Many sheets, one decode of the source file.
+
+    ffmpeg's select filter walks the whole film for every sheet. Ten sheets
+    cost ten full decodes. Taking the union of every requested frame in one
+    pass and painting the sheets from that buffer collapses it to one.
+    """
+    if not groups:
+        return []
+    all_frames = sorted({f for g in groups for f in g})
+    raw = _extract_cells(path, all_frames, work, cell_w, cell_h)
+    cell_bytes = cell_w * cell_h * 3
+    got = len(raw) // cell_bytes
+    index = {f: i for i, f in enumerate(all_frames) if i < got}
+    written = []
+    for group, out in zip(groups, outs):
+        picked = [f for f in group if f in index]
+        if not picked:
+            continue
+        buf = b"".join(raw[index[f] * cell_bytes:(index[f] + 1) * cell_bytes]
+                       for f in picked)
+        written.append(_paint_sheet(buf, picked, out, work,
+                                    cell_w, cell_h, cols))
+    return written
 
 
 def _cell_count(scenes: list[dict], fps: float, step: float,
@@ -571,12 +698,18 @@ def report_md(meta: dict, seg: dict, out_dir: Path,
     lines = [
         f"# {Path(meta['path']).name}",
         "",
-        f"- frames: **{meta['frames']}**  |  fps: **{meta['fps']:g}**  "
-        f"|  {meta['duration']:.2f}s  |  {meta['width']}x{meta['height']}",
+        f"- frames: **{meta['frames']}**  |  fps: **{meta['fps_fraction']}** "
+        f"({meta['fps']:.6f})  |  {meta['width']}x{meta['height']}",
+        f"- duration: container {meta['duration']:.4f} s | "
+        f"frames/fps **{meta['duration_from_frames']:.6f} s** "
+        "(audio length is not the film length)",
         f"- sha256: `{meta['sha256'][:16]}...`",
         f"- audio: {meta['audio']['codec'] if meta['audio'] else 'none'}",
         "",
         "## Scenes",
+        "",
+        "Times are frame / fps, truncated to 6 places. Never rounded: "
+        "rounding adds a frame.",
         "",
         "| # | start | end | dur | origin | cells |",
         "|---:|---:|---:|---:|---|---:|",
@@ -585,8 +718,8 @@ def report_md(meta: dict, seg: dict, out_dir: Path,
     for s in seg["scenes"]:
         c = cells_by_scene.get(s["n"])
         n = c["cells"] if c else "-"
-        lines.append(f"| {s['n']} | {s['start']:.2f} | {s['end']:.2f} "
-                     f"| {s['dur']:.2f} | {s['origin']} | {n} |")
+        lines.append(f"| {s['n']} | {s['start']:.6f} | {s['end']:.6f} "
+                     f"| {s['dur']:.6f} | {s['origin']} | {n} |")
     lines += [
         "",
         f"cuts {len(seg['cuts'])} | fades {len(seg['fades'])} | "
@@ -596,6 +729,30 @@ def report_md(meta: dict, seg: dict, out_dir: Path,
         f"{seg['rejected']} | cells {cov['cells'] if cov else '-'}",
         "",
     ]
+
+    if seg.get("suspects"):
+        lines += ["## Suspects (local change, not a cut)", "",
+                  "A tile changed and stayed changed while the global median "
+                  "did not move. Open the probe sheets; do not count these "
+                  "as cuts.", ""]
+        for s in seg["suspects"]:
+            lines.append(
+                f"- frame {s['start']}-{s['end']} (mid {s['frame']}, "
+                f"tile {s['tile']}, local {s['local']}, "
+                f"median {s['median']})")
+        lines.append("")
+
+    if cov and cov.get("probe_pages"):
+        lines += [
+            "## Consecutive frames at every mark",
+            "",
+            f"±{PROBE_RADIUS} frames around every cut, fade and suspect, "
+            "in frame order. A one-frame flash, a blur and the direction "
+            "of an entrance only exist here:",
+            "",
+            "- " + ", ".join(f"`{p}`" for p in cov["probe_pages"]),
+            "",
+        ]
 
     if cov:
         spc = cov.get("seconds_per_cell")
@@ -657,18 +814,28 @@ def manifest(meta: dict, seg: dict, out_dir: Path,
     out = {
         "source": {k: meta[k] for k in ("path", "sha256", "fps", "frames",
                                         "duration", "width", "height")},
+        "clock": {
+            "fps": meta["fps_fraction"],
+            "session_rule": "duration = frames / fps, not audio length",
+            "frames_to_seconds": f"frame / fps, truncate to {TIME_DECIMALS} "
+                                 "places -- rounding lands a frame late",
+        },
         "sampling": {
             "note": "cells are stamped with source frame numbers",
             "fps_equation": "seconds = frame / fps",
             "rule": (f"one overview cell per {SHEET_STEP_SEC:g} s of footage, "
                      f"min {SHEET_MIN_PER_SCENE} per scene, whole-file budget "
                      f"{SHEET_TOTAL_MAX}"),
+            "probes": (f"±{PROBE_RADIUS} consecutive frames around every "
+                       "cut, fade and suspect"),
         },
+        "suspects": seg.get("suspects", []),
         "scenes": items,
         "limits": [
             "no text reading in this pass -- read the sheets",
             "no audio transcription in this pass",
             "soft crossfades below FADE_DRIFT are not detected",
+            "a suspect is a local change to inspect, never a counted cut",
         ],
     }
     if cov:
@@ -682,6 +849,7 @@ def manifest(meta: dict, seg: dict, out_dir: Path,
                  "sheet": d.get("sheets", [f"folhas/denso_{d['scene']:02d}.jpg"])[0]}
                 for d in cov.get("dense", [])
             ],
+            "probe_pages": cov.get("probe_pages", []),
         }
         out["limits"].append(
             "an overview cell is a sample; scenes over "
@@ -707,26 +875,34 @@ def cmd_scan(args) -> int:
         meta = probe(src)
         scenes = scene_scores(src, work)
         stats = frame_stats(src, work)
-        medians = median_diffs(src, meta)
-        seg = segment(meta["fps"], meta["frames"], scenes, stats, medians)
+        medians, locals_, tile_ids = median_diffs(src, meta)
+        seg = segment(meta["fps"], meta["frames"], scenes, stats, medians,
+                      locals_, tile_ids)
 
-        # metrics table, one row per frame
+        # metrics table, one row per frame. `local` is a hotspot, not a cut.
         with (out / "metrics.tsv").open("w", encoding="utf-8", newline="\n") as f:
-            f.write("frame\tsec\tYAVG\tYDIF\tmedian\tscene\n")
+            f.write("frame\tsec\tYAVG\tYDIF\tmedian\tlocal\ttile\tscene\n")
             sc = {n: s for n, s in scenes}
             for i, r in enumerate(stats):
                 med = medians[i] if i < len(medians) else 0.0
+                loc = locals_[i] if i < len(locals_) else 0.0
+                tile = tile_ids[i] if i < len(tile_ids) else -1
                 f.write(f"{r['n']}\t{r['t']:.4f}\t{r.get('YAVG', 0):.3f}\t"
-                        f"{r.get('YDIF', 0):.3f}\t{med:.1f}\t"
-                        f"{sc.get(r['n'], 0):.4f}\n")
+                        f"{r.get('YDIF', 0):.3f}\t{med:.1f}\t{loc:.1f}\t"
+                        f"{tile}\t{sc.get(r['n'], 0):.4f}\n")
+
+        # Every sheet is planned first, then decoded once. Doing an ffmpeg
+        # pass per sheet walks the whole film each time and costs minutes.
+        sheet_groups: list[list[int]] = []
+        sheet_outs: list[Path] = []
 
         # overview cells: density, not a fixed count per scene
         plan = plan_cells(seg["scenes"], meta["fps"])
         cells = [c for c in plan["cells"] if 0 <= c < meta["frames"]]
         for i in range(0, len(cells), SHEET_CELLS_PER_PAGE):
-            contact_sheet(src, cells[i:i + SHEET_CELLS_PER_PAGE],
-                          sheets / f"folha_{i // SHEET_CELLS_PER_PAGE + 1:02d}.jpg",
-                          work, cols=GRID_COLS)
+            sheet_groups.append(cells[i:i + SHEET_CELLS_PER_PAGE])
+            sheet_outs.append(
+                sheets / f"folha_{i // SHEET_CELLS_PER_PAGE + 1:02d}.jpg")
 
         # the blind spot closes here, not in the prompt: any scene long
         # enough for two overview cells to straddle a transition gets its
@@ -740,12 +916,43 @@ def cmd_scan(args) -> int:
                      for i in range(0, len(frames), SHEET_CELLS_PER_PAGE)]
             for pno, page in enumerate(pages, 1):
                 suffix = f"_{chr(96 + pno)}" if len(pages) > 1 else ""
-                contact_sheet(src, page,
-                              sheets / f"denso_{d['scene']:02d}{suffix}.jpg",
-                              work, cols=GRID_COLS)
+                sheet_groups.append(page)
+                sheet_outs.append(
+                    sheets / f"denso_{d['scene']:02d}{suffix}.jpg")
             d["sheets"] = [f"folhas/denso_{d['scene']:02d}"
                            + (f"_{chr(96 + i)}" if len(pages) > 1 else "")
                            + ".jpg" for i in range(1, len(pages) + 1)]
+
+        # Consecutive frames around every mark. A sheet a second apart
+        # cannot show which way a thing enters, a blur at a cut, or a
+        # one-frame flash. These are read, not measured.
+        marks = sorted({c["frame"] for c in seg["cuts"]}
+                       | {f["frame"] for f in seg["fades"]}
+                       | {s["frame"] for s in seg["suspects"]})
+        probes: list[int] = []
+        probe_ranges: list[list[int]] = []
+        for m in marks:
+            span = [f for f in range(max(0, m - PROBE_RADIUS),
+                                     min(meta["frames"], m + PROBE_RADIUS + 1))]
+            if span:
+                probe_ranges.append(span)
+                for f in span:
+                    if f not in probes:
+                        probes.append(f)
+        probes_dir = out / "probes"
+        probe_pages: list[str] = []
+        probe_cells = sorted(probes)
+        if probe_cells:
+            probes_dir.mkdir(exist_ok=True)
+            for i in range(0, len(probe_cells), SHEET_CELLS_PER_PAGE):
+                page = probe_cells[i:i + SHEET_CELLS_PER_PAGE]
+                name = f"probe_{i // SHEET_CELLS_PER_PAGE + 1:02d}.jpg"
+                sheet_groups.append(page)
+                sheet_outs.append(probes_dir / name)
+                probe_pages.append(f"probes/{name}")
+
+        contact_sheets_batch(src, sheet_groups, sheet_outs, work,
+                             cols=GRID_COLS)
 
         cov = {
             "frames": meta["frames"],
@@ -756,6 +963,8 @@ def cmd_scan(args) -> int:
                 (meta["frames"] / meta["fps"]) / max(1, len(cells)), 2),
             "scenes": plan["scenes"],
             "dense": dense,
+            "probe_ranges": probe_ranges,
+            "probe_pages": probe_pages,
         }
         if plan["scenes"]:
             cov["longest_scene"] = max(plan["scenes"], key=lambda c: c["dur"])

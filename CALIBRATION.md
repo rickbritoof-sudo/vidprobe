@@ -166,6 +166,46 @@ No cut mark, no luma drift, no scene-score spike. The mean does jump there
 useless elsewhere. This is the documented crossfade limit, now visible
 instead of merely admitted.
 
+## 1.0.2: three things taken from a frame-accurate rebuild workflow
+
+The reverse-engineering workflow for video contributed three rules that
+turned out to be measurable here.
+
+**1. Time is truncated, not rounded.** The old code wrote `round(a / fps,
+2)`. Frame 83 at 30 fps became `2.767`, which is frame 84. All scene times
+are now `floor(frame / fps × 10⁶) / 10⁶`: `2.766666`, `17.333333`,
+`13.966666` on the calibration file. `fps` keeps its source fraction
+(`30/1`; NTSC would stay `30000/1001`) and duration is `frames / fps`
+(49.300000 s), not the container's audio-driven 49.4324 s.
+
+**2. Read consecutive frames at every mark.** The overview, however dense,
+cannot show which way a thing enters, a blur at a cut, or a one-frame flash.
+`scan` now emits ±3 frames around every cut, fade and suspect in `probes/`
+(23 windows, 6 pages on this file). This is where the 582-597 white passage
+and the 543 cut become legible.
+
+**3. A local change is worth naming even when the global median is quiet.**
+The 64 px frame is split into 4×4 tiles. The hottest tile per frame is
+reported as `local` / `tile`; six consecutive frames on the same tile above
+11 become a `suspect`, never a cut. Four suspects on the calibration file:
+
+```
+frames 233-239   tile 8   local 30   median 1
+frames 399-407   tile 12  local 48   median 3   <- the 401 join
+frames 448-458   tile 12  local 24   median 3
+frames 810-818   tile 1   local 53   median 1
+```
+
+The PiP at 377-389 is still not flagged: it covers too little of any single
+tile. It is caught by the dense sheet and the probe sheets instead. Two
+imperfect signals with different biases beat one trusted signal.
+
+**Cost.** Ten sheets used to mean ten full ffmpeg decodes: 161.6 s. All
+sheets are now planned first and decoded in one pass through
+`contact_sheets_batch`; the same run takes **44.5 s**. The tool got three new
+outputs without getting slower than the thing it replaced by an order of
+magnitude.
+
 ## If your footage disagrees
 
 Thresholds are named constants at the top of `vidprobe.py`. The ones that
@@ -178,6 +218,7 @@ travel worst:
 | `MIN_SCENE` | 12 | cutting faster than 0.4 s per shot |
 | `FADE_SMOOTH_MAX` | 45.0 | hard-light transitions legitimately exceed one step |
 | `SHEET_STEP_SEC` | 1.2 | you need denser overviews, and accept more pages |
+| `LOCAL_SUSPECT` | 11.0 | insets and punch-ins stop registering, or hands start |
 
 Change one at a time and re-run `test_vidprobe.py`. If a tune breaks the
 synthetic clip, the tune is wrong.

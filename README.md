@@ -94,8 +94,10 @@ out/relatorio.md    tabela de cenas em segundos decimais
 out/cenas.json      metadados + segmentação completa
 out/metrics.tsv     uma linha por frame: YAVG, YDIF, median, scene
 out/manifest.json   o que o modelo deve ler, e em que ordem
-out/folhas/*.jpg    folhas com o número do frame queimado
-out/folhas/denso_NN.jpg  folha densa das cenas com mais de 6 s
+out/folhas/*.jpg              folhas gerais
+out/folhas/denso_NN.jpg       folha densa das cenas com mais de 6 s
+out/probes/probe_NN.jpg       ±3 frames consecutivos em cada marca
+out/metrics.tsv               uma linha por frame: YAVG, YDIF, median, local, tile, scene
 ```
 
 ---
@@ -126,6 +128,18 @@ frames 389 e 401 que a mediana não marca (3–8, limiar 11).
 Tempo de execução no ficheiro de teste: **19,8 s** (era 13,2 s; as folhas
 densas custam ~6,6 s). O teste passa a verificar também a densidade — com
 funções puras, sem ffmpeg.
+
+---
+
+## 1.0.2 — o que a skill de reconstrução ensinou
+
+Três regras importadas e medidas:
+
+1. **Tempo truncado, não arredondado.** `round(83/30, 2)` dá `2.767`, que é o frame 84. Passou a ser `2.766666`. O `fps` mantém a fracção de origem (`30000/1001` não vira `29.97`) e a duração do filme é `frames / fps`, não o comprimento do áudio.
+2. **Frames consecutivos em cada marca.** `probes/` tem ±3 frames em torno de cada corte, fade e suspeito. É aí que um flash de 1 frame, um blur no corte e a direcção de uma entrada existem — uma folha a 1 s não mostra.
+3. **`suspects` separado de `cuts`.** Um quadrante 4×4 muda e fica mudado enquanto a mediana global não mexe. No ficheiro de teste apanha os frames 399–407 (local 48, mediana 3), a junta que os dois detectores perderam. Nunca é contado como corte.
+
+Custo: as folhas passaram a ser descodificadas **numa única passagem** (`contact_sheets_batch`). A corrida que demorava 161,6 s com 10 folhas passou a **44,5 s**.
 
 ---
 

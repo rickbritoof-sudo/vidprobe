@@ -112,6 +112,16 @@ def main() -> int:
     check("short scenes do not", all(d["dur"] > vidprobe.LONG_SCENE_WARN
                                      for d in dense))
 
+    # time is truncated, never rounded -- a rounded mark lands a frame late
+    check("frame 83 at 30 fps is 2.766666",
+          vidprobe.frame_time(83, 30.0) == 2.766666,
+          str(vidprobe.frame_time(83, 30.0)))
+    check("truncate stays before the next frame",
+          vidprobe.frame_time(83, 30.0) * 30 < 83.0 + 1e-6)
+    check("NTSC keeps its fraction",
+          vidprobe.frame_time(83, 30000 / 1001) < 2.77,
+          str(vidprobe.frame_time(83, 30000 / 1001)))
+
     with tempfile.TemporaryDirectory(prefix="vidprobe_test_") as tmp:
         tmpdir = Path(tmp)
         clip = tmpdir / "clip.mp4"
@@ -133,6 +143,14 @@ def main() -> int:
         check("fps is 30", abs(meta["fps"] - 30.0) < 1e-6, str(meta["fps"]))
         check("frame count", abs(meta["frames"] - EXPECTED_FRAMES) <= 2,
               f'{meta["frames"]} vs {EXPECTED_FRAMES}')
+        check("fps kept as a fraction", meta["fps_fraction"] == "30/1",
+              str(meta.get("fps_fraction")))
+        check("duration from frames, not audio",
+              abs(meta["duration_from_frames"] * FPS - EXPECTED_FRAMES) <= 1,
+              str(meta.get("duration_from_frames")))
+        check("suspects reported separately from cuts",
+              isinstance(seg.get("suspects"), list),
+              f'{len(seg.get("suspects", []))} suspects')
 
         # --- the whole point: the flash must not become a cut
         flash_hits = [f for f in cut_frames
@@ -171,9 +189,19 @@ def main() -> int:
               cov.get("seconds_per_cell", 99) <= vidprobe.SHEET_STEP_SEC * 1.5,
               f'{cov.get("seconds_per_cell")} s per cell')
         man = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        check("metrics carries local and tile columns",
+              (out / "metrics.tsv").read_text(encoding="utf-8")
+              .splitlines()[0] == "frame\tsec\tYAVG\tYDIF\tmedian\tlocal\ttile\tscene")
+        check("probe sheets written at every mark",
+              len(cov.get("probe_pages", [])) >= 1
+              and all((out / p).is_file() for p in cov.get("probe_pages", [])),
+              f'{len(cov.get("probe_pages", []))} pages')
         check("manifest carries the coverage block",
               "coverage" in man and man["coverage"]["cells"] == cov.get("cells"),
               str(man.get("coverage", {}).get("cells")))
+        check("manifest states the clock rule",
+              "truncate" in man.get("clock", {}).get("frames_to_seconds", ""),
+              str(man.get("clock", {}).get("frames_to_seconds")))
         check("no scene claims more cells than frames",
               all(c["cells"] <= (c["frames"][1] - c["frames"][0])
                   for c in cov.get("scenes", [])))

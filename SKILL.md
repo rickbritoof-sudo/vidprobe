@@ -23,12 +23,24 @@ numbers. If you did not open a frame, say you did not.
 | `YDIF` | ffmpeg signalstats | mean \|Δframe\|. Inflated by motion. reference only |
 | `YAVG` | ffmpeg signalstats | mean luma per frame. drives fade detection |
 | `scene` | ffmpeg scene filter | histogram distance. cross-check only |
-| `coverage` | this tool | one cell per 0.9 s, plus dense sheets for long scenes |
+| `local` / `tile` | Python, 4×4 tiles | local hotspot. `suspect`, never a cut |
+| `coverage` | this tool | one cell per 0.9 s, dense sheets and probe sheets |
 
 Why the median and not the mean: a hand crossing frame moves ~10% of the
 pixels. The mean jumps to 25-31 and screams "cut"; the median stays at
 3-6 because the other 90% is unchanged. On the calibration footage that
 difference produced 3 false cuts out of 15.
+
+## The clock
+
+- `fps` is kept as a fraction (`30000/1001` stays that way). NTSC is not
+  29.97; the rounded label drifts a frame over a long film.
+- Frame to seconds is `frame / fps`, **truncated** to six places. Frame 83
+  at 30 fps is `2.766666`, not `2.767` — the rounded value lands on frame 84.
+  This also applies to `end` and `dur`.
+- Film length is `frames / fps`, not the audio stream's length. The AAC
+  priming in the calibration file makes the container 49.4324 s while the
+  picture is 49.300000 s. Quote the picture.
 
 ## Workflow
 
@@ -37,7 +49,8 @@ python vidprobe.py scan VIDEO -o out
 ```
 
 Produces `out/relatorio.md`, `out/cenas.json`, `out/metrics.tsv`,
-`out/manifest.json`, `out/folhas/*.jpg`.
+`out/manifest.json`, `out/folhas/*.jpg`, `out/folhas/denso_*.jpg`,
+`out/probes/probe_*.jpg`.
 
 Then, in this order:
 
@@ -62,9 +75,20 @@ Then, in this order:
    ```
    A missing cut mark means the detector did not see the join, not that
    there is no join. Crossfades below the drift threshold are a known limit.
-5. **Text is always a second pass.** The overview never reads small text.
+5. **Read `probes/` before you write anything about a transition.** `scan`
+   emits ±3 consecutive frames around every cut, fade and suspect, paged at
+   28 cells. A one-frame flash, a blur at a cut, and which way something
+   enters exist only in consecutive frames — an overview a second apart
+   cannot show them.
+6. **`suspects` is a list of places to look, not cuts.** A 4×4 tile of the
+   downscaled frame changed and stayed changed while the global median did
+   not move. On the calibration file this caught frames 399-407 (local 48,
+   median 3) — the join the two detectors missed. Never count a suspect as a
+   shot change, and never ignore one.
+7. **Text is always a second pass.** The overview never reads small text.
    Request the exact frame at native resolution.
-6. **Only then** write the description.
+8. **Only then** write the description. Work alone: one agent holding the
+   whole film beats several agents each re-watching a piece.
 
 ## Reporting format
 
