@@ -1,0 +1,74 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  regression:
+    name: ${{ matrix.os }} / py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest,  python: "3.9"  }
+          - { os: ubuntu-latest,  python: "3.12" }
+          - { os: macos-latest,   python: "3.12" }
+          - { os: windows-latest, python: "3.12" }
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      # ffmpeg is the only runtime dependency. Installed per-OS rather than
+      # through a third-party action so the supply chain stays short.
+      - name: ffmpeg (ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+
+      - name: ffmpeg (macos)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+
+      - name: ffmpeg (windows)
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg -y --no-progress
+
+      - name: ffmpeg version
+        run: ffmpeg -version | head -n 1
+
+      # The point of this job: the synthetic clip proves the tool separates
+      # a white flash from a hard cut. If this fails, the tool's thesis is
+      # false and nothing else about it matters.
+      - name: regression suite
+        run: python test_vidprobe.py
+
+      - name: package installs and exposes the console script
+        shell: bash
+        run: |
+          python -m pip install --quiet --upgrade pip
+          python -m pip install --quiet .
+          vidprobe verify --help > /dev/null
+          python -c "import vidprobe, sys; print('module ok', vidprobe.__name__)"
+
+  metadata:
+    name: skill contract present
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: SKILL.md has required frontmatter
+        run: |
+          head -n 1 SKILL.md | grep -qx -- '---'
+          grep -qx 'name: vidprobe' SKILL.md
+          grep -q '^description: ' SKILL.md
+          echo "frontmatter ok"
+      - name: calibration trail exists
+        run: test -s CALIBRATION.md && grep -q '17' CALIBRATION.md

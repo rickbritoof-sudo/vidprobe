@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vidprobe"
+version = "1.0.0"
+description = "Deterministic video measurement for agents: frame-accurate shot boundaries, cut/flash/fade separation, verifiable contact sheets."
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = [
+    "video",
+    "scene-detection",
+    "shot-boundary",
+    "ffmpeg",
+    "agent-skill",
+    "video-understanding",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Video",
+    "Topic :: Multimedia :: Video :: Analysis",
+]
+
+[project.scripts]
+vidprobe = "vidprobe:main"
+
+[project.urls]
+Homepage = "https://github.com/rickbritoof-sudo/vidprobe"
+Source = "https://github.com/rickbritoof-sudo/vidprobe"
+
+[tool.setuptools]
+py-modules = ["vidprobe"]
+
+[tool.setuptools.data-files]
+"share/vidprobe" = ["SKILL.md", "CALIBRATION.md", "README.md", "LICENSE"]

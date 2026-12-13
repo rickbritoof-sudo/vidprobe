@@ -1,0 +1,148 @@
+# vidprobe
+
+Mede um vídeo antes de o descrever. Cortes exactos ao frame, separação
+entre corte / flash / fade / movimento de câmara, e folhas de contacto com
+o número do frame queimado na imagem — para que nenhuma afirmação sobre um
+vídeo seja inventada.
+
+```
+python vidprobe.py scan video.mp4 -o out
+```
+
+Requisitos: **Python 3.9+** e **ffmpeg no PATH**. Mais nada. Sem numpy,
+sem OpenCV, sem PyAV, sem rede.
+
+---
+
+## Isto é uma skill ou um plugin?
+
+É uma **skill**: uma pasta com um `SKILL.md` que um agente lê. Não há
+build, não há instalação, não há servidor. Copiar a pasta é instalar.
+
+A diferença que importa:
+
+| | o que é | viaja como |
+|---|---|---|
+| **Skill** | texto que entra no contexto do agente | pasta |
+| **Plugin** | embalagem + permissões + actualizações | pacote |
+| **Tool/MCP** | capacidade executável | servidor |
+
+Esta é skill **e** código. O `SKILL.md` diz ao agente o que fazer; o
+`vidprobe.py` faz a medição. Um agente que leia só o `SKILL.md` sabe o que
+perguntar mas não mede nada. Um agente que corra só o `.py` mede mas não
+sabe interpretar. Os dois juntos são o produto.
+
+---
+
+## Instalação
+
+### 1. Como skill global (OpenCode)
+
+```powershell
+$dst = "$env:USERPROFILE\.config\opencode\skills\vidprobe"
+New-Item -ItemType Directory -Force -Path $dst | Out-Null
+Copy-Item .\* -Destination $dst -Recurse -Force
+```
+
+Fica disponível em qualquer sessão, em qualquer pasta.
+
+### 2. Como skill de projecto (Claude Code, Codex, Cursor)
+
+```powershell
+$dst = "C:\caminho\do\projecto\.agents\skills\vidprobe"
+New-Item -ItemType Directory -Force -Path $dst | Out-Null
+Copy-Item .\* -Destination $dst -Recurse -Force
+```
+
+### 3. Sem skill nenhuma
+
+O script funciona sozinho. Um agente que saiba correr comandos usa-o:
+
+```bash
+python vidprobe.py scan video.mp4 -o out
+```
+
+---
+
+## Uso
+
+```bash
+# passagem completa: metadados, cortes, fades, cenas, folhas
+python vidprobe.py scan video.mp4 -o out
+
+# folha de contacto de frames à escolha
+python vidprobe.py sheet video.mp4 519-534 -o out/detalhe.jpg
+
+# áudio cortado por ÍNDICE DE FRAME
+python vidprobe.py audio video.mp4 0-300,600-900 -o out/audio
+
+# metadados + sha256, sem descodificar
+python vidprobe.py verify video.mp4
+
+# teste de regressão (gera o próprio clipe, não precisa de fixture)
+python test_vidprobe.py
+```
+
+Saída:
+
+```
+out/relatorio.md    tabela de cenas em segundos decimais
+out/cenas.json      metadados + segmentação completa
+out/metrics.tsv     uma linha por frame: YAVG, YDIF, median, scene
+out/manifest.json   o que o modelo deve ler, e em que ordem
+out/folhas/*.jpg    folhas com o número do frame queimado
+```
+
+---
+
+## O que ele não faz
+
+- **Não lê texto.** Aponta onde olhar. A leitura é do modelo.
+- **Não transcreve áudio.** Corta por frame e entrega WAV.
+- **Não entende conteúdo.** Sabe onde os planos mudam, não o que está neles.
+- **Não apanha crossfades suaves** entre texturas parecidas. Está na
+  lista de limites, não escondido.
+
+---
+
+## Sobre reprodutibilidade
+
+Esta ferramenta é determinística em relação ao **input** e às **versões
+das ferramentas**. Não é determinística em relação ao modelo que a usa.
+
+Números medidos, não prometidos:
+
+- O mesmo ficheiro, o mesmo modelo, quatro iteracções de limiar: **17, 11,
+  14 e 16 cenas**. A variação veio da escolha da estatística e das portas
+  de fade, não do vídeo. A versão embarcada devolve **16**.
+- `metrics.tsv` é **idêntico byte a byte** entre duas execuções na mesma
+  máquina. Isso está no teste.
+- Entre builds diferentes do ffmpeg, uma fronteira pode andar ±1 frame,
+  porque o arredondamento do `swscale` não é garantido igual.
+
+Portanto: **medições portam, descrições não.** Um modelo diferente que
+corra este script no mesmo ficheiro obtém as mesmas fronteiras. O que ele
+escreve sobre elas é linguagem, e linguagem não se reproduz.
+
+---
+
+## Estrutura
+
+```
+vidprobe/
+├── SKILL.md          contrato para o agente (inglês, universal)
+├── README.md         este ficheiro
+├── CALIBRATION.md    de onde vem cada limiar, com os números medidos
+├── vidprobe.py        medição: ffmpeg + stdlib
+└── test_vidprobe.py   regressão: gera o próprio clipe sintético
+```
+
+O teste gera um clipe de 6 s com um flash branco de 2 frames e um corte
+seco aos 3 s. Exige que o flash seja **rejeitado** e o corte **mantido**.
+Se esse teste falhar, a tese central da ferramenta é falsa.
+
+---
+
+## Licença
+
+MIT. Usa, forka, melhora. Se mudares um limiar, corre o teste.

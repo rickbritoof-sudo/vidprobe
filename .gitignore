@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+_out/
+_t/
+_t2/
+out/
+vidprobe_out/
+*.ppm
+_venv/
+build/
+dist/
+*.egg-info/

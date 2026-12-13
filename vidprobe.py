@@ -1,0 +1,651 @@
+#!/usr/bin/env python3
+"""vidprobe -- deterministic video measurement.
+
+Layer A: ffmpeg decodes, Python measures.
+No numpy. No OpenCV. No PyAV. No network.
+
+Every number this tool prints is derived from the pixels of the input file
+plus integer arithmetic. Two machines with the same ffmpeg build produce
+the same report. Different ffmpeg builds may drift by one frame on a soft
+transition -- that is documented, not hidden.
+
+Calibration (see CALIBRATION.md) comes from a 1479-frame / 49.3 s vertical
+clip at 30 fps. Thresholds are named constants at the top of this file.
+Override them on the command line when your footage disagrees.
+"""
+
+from __future__ import annotations
+
+import argparse
+import array
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import wave
+from pathlib import Path
+
+FFMPEG = "ffmpeg"
+FFPROBE = "ffprobe"
+
+# --- thresholds (calibrated, see CALIBRATION.md) -------------------------
+SCENE_CUT = 0.10      # ffmpeg scene_score: reported as cross-check only
+MED_CUT = 11.0        # median |delta frame| in luma units: the cut detector
+MIN_SCENE = 12        # frames: anything shorter is not a scene
+MERGE_GAP = 15        # frames: two marks closer than this are one event
+FADE_WINDOW = 15      # frames: drift window for fades
+FADE_DRIFT = 28.0     # luma units of accumulated change
+FADE_MAX_SCENE = 0.10 # a fade cannot contain a cut
+FADE_FLOOR = 1.5      # mean |dY| inside the window: must be alive, not frozen
+FADE_TOLERANCE = 22.0 # luma units a fade may wander off the straight line
+FADE_SMOOTH_MAX = 45.0 # largest single-frame luma step allowed inside a fade
+
+# --- contact sheet geometry ---------------------------------------------
+GRID_COLS = 7
+GRID_W = 162
+GRID_H = 288
+LABEL = 2             # digit scale factor for burned frame numbers
+
+# 5x7 bitmap digits, so labels never depend on installed fonts.
+DIGITS = {
+    "0": ("01110", "10001", "10011", "10101", "11001", "10001", "01110"),
+    "1": ("00100", "01100", "00100", "00100", "00100", "00100", "01110"),
+    "2": ("01110", "10001", "00001", "00010", "00100", "01000", "11111"),
+    "3": ("11111", "00010", "00100", "00010", "00001", "10001", "01110"),
+    "4": ("00010", "00110", "01010", "10010", "11111", "00010", "00010"),
+    "5": ("11111", "10000", "11110", "00001", "00001", "10001", "01110"),
+    "6": ("00110", "01000", "10000", "11110", "10001", "10001", "01110"),
+    "7": ("11111", "00001", "00010", "00100", "01000", "01000", "01000"),
+    "8": ("01110", "10001", "10001", "01110", "10001", "10001", "01110"),
+    "9": ("01110", "10001", "10001", "01111", "00001", "00010", "01100"),
+}
+
+
+class ToolError(RuntimeError):
+    pass
+
+
+def run(cmd: list[str], cwd: Path | None = None) -> bytes:
+    r = subprocess.run(cmd, cwd=str(cwd) if cwd else None,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if r.returncode != 0:
+        tail = r.stderr.decode("utf-8", "replace").strip().splitlines()[-8:]
+        raise ToolError("\n".join(tail) or f"exit {r.returncode}: {cmd[0]}")
+    return r.stdout
+
+
+def require_tools() -> None:
+    missing = [t for t in (FFMPEG, FFPROBE) if shutil.which(t) is None]
+    if missing:
+        raise ToolError(
+            f"missing: {', '.join(missing)}. Install ffmpeg and put it on PATH."
+        )
+
+
+# --- 1. metadata ---------------------------------------------------------
+
+def probe(path: Path) -> dict:
+    raw = run([FFPROBE, "-v", "error", "-show_streams", "-show_format",
+               "-of", "json", str(path)])
+    j = json.loads(raw)
+    video = next((s for s in j["streams"] if s["codec_type"] == "video"), None)
+    if video is None:
+        raise ToolError("no video stream")
+    audio = next((s for s in j["streams"] if s["codec_type"] == "audio"), None)
+
+    num, den = video["r_frame_rate"].split("/")
+    fps = float(num) / float(den)
+    duration = float(j["format"].get("duration") or 0.0)
+    frames = int(video.get("nb_frames") or 0)
+    if frames <= 0:
+        frames = int(round(duration * fps))
+
+    return {
+        "path": str(path),
+        "sha256": sha256(path),
+        "bytes": path.stat().st_size,
+        "fps": fps,
+        "frames": frames,
+        "duration": duration,
+        "width": int(video["width"]),
+        "height": int(video["height"]),
+        "codec": video.get("codec_name"),
+        "audio": None if audio is None else {
+            "codec": audio.get("codec_name"),
+            "sample_rate": int(audio["sample_rate"]),
+            "channels": int(audio["channels"]),
+        },
+    }
+
+
+def sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# --- 2. per-frame signals ------------------------------------------------
+
+def _parse_meta(blob: str) -> list[dict]:
+    """Turn ffmpeg `metadata=print` output into one dict per frame."""
+    out: list[dict] = []
+    cur: dict = {}
+    for line in blob.splitlines():
+        m = re.match(r"frame:\s*(\d+).*pts_time:([0-9.]+)", line)
+        if m:
+            if cur:
+                out.append(cur)
+            cur = {"n": int(m.group(1)), "t": float(m.group(2))}
+            continue
+        # keys come as lavfi.signalstats.YAVG and as bare lavfi.scene_score
+        m = re.match(r"lavfi\.(?:[a-z]+\.)?([A-Za-z_]+)=(-?[0-9.]+)", line)
+        if m and cur:
+            cur[m.group(1)] = float(m.group(2))
+    if cur:
+        out.append(cur)
+    return out
+
+
+def scene_scores(path: Path, work: Path) -> list[tuple[int, float]]:
+    """Scene-change score per frame, computed by ffmpeg's scene filter."""
+    meta = work / "_scene.txt"
+    if meta.exists():
+        meta.unlink()
+    # Relative filename + cwd: avoids escaping Windows drive letters into a
+    # filtergraph, which breaks on the colon.
+    run([FFMPEG, "-hide_banner", "-loglevel", "error", "-i", str(path),
+         "-vf", "scale=160:-1,select='gt(scene,0)',metadata=print:file=_scene.txt",
+         "-f", "null", "-"], cwd=work)
+    rows = _parse_meta(meta.read_text(encoding="utf-8", errors="replace"))
+    return [(r["n"], r.get("scene_score", 0.0)) for r in rows if "t" in r]
+
+
+def frame_stats(path: Path, work: Path) -> list[dict]:
+    """Luma mean and mean abs difference per frame, via signalstats."""
+    meta = work / "_stats.txt"
+    if meta.exists():
+        meta.unlink()
+    run([FFMPEG, "-hide_banner", "-loglevel", "error", "-i", str(path),
+         "-vf", "scale=160:-1,signalstats,metadata=print:file=_stats.txt",
+         "-f", "null", "-"], cwd=work)
+    return _parse_meta(meta.read_text(encoding="utf-8", errors="replace"))
+
+
+def median_diffs(path: Path, meta: dict) -> list[float]:
+    """Median absolute frame difference, per frame.
+
+    The median is the whole point. A hand crossing the frame moves a small
+    share of the pixels: the mean difference jumps, the median barely moves.
+    A cut changes every pixel: both jump. Measured on this footage, a camera
+    pan scored MAE 25-31 while its median stayed at 3-6.
+
+    Computed downscaled to 64 px wide in pure Python -- no numpy, and the
+    result does not depend on any library's resize implementation beyond
+    ffmpeg's own swscale.
+    """
+    tw = 64
+    th = max(2, int(round(tw * meta["height"] / meta["width"] / 2)) * 2)
+    raw = run([FFMPEG, "-hide_banner", "-loglevel", "error", "-i", str(path),
+               "-vf", f"scale={tw}:{th},format=gray", "-vsync", "0",
+               "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+    cell = tw * th
+    n = len(raw) // cell
+    out: list[float] = [0.0]
+    prev = raw[0:cell]
+    from operator import sub
+    for i in range(1, n):
+        cur = raw[i * cell:(i + 1) * cell]
+        if len(cur) < cell:
+            break
+        d = list(map(abs, map(sub, cur, prev)))
+        d.sort()
+        out.append(float(d[len(d) // 2]))
+        prev = cur
+    return out
+
+
+# --- 3. segmentation -----------------------------------------------------
+
+def _median(v: list[float], a: int, b: int) -> float:
+    s = sorted(v[max(0, a):min(len(v), b)])
+    return s[len(s) // 2] if s else 0.0
+
+
+def segment(fps: float, n_frames: int,
+            scenes: list[tuple[int, float]],
+            stats: list[dict],
+            medians: list[float]) -> dict:
+    """Cut + fade detection.
+
+    A cut is decided by the MEDIAN frame difference, not the mean and not
+    ffmpeg's scene score. Both of those fire on local motion: a hand or a
+    pan moves enough pixels to cross a mean-based threshold while the bulk
+    of the image is unchanged. The median ignores the moving part.
+
+    ffmpeg's scene score is still computed and reported per mark, because
+    agreement between two independent detectors is evidence and
+    disagreement is a reason to look at the frames.
+    """
+    n_frames = min(n_frames, len(medians), len(stats))
+    luma = [s.get("YAVG", 0.0) for s in stats][:n_frames]
+    ydif = [s.get("YDIF", 0.0) for s in stats][:n_frames]
+    md = medians[:n_frames]
+    score_at = {f: s for f, s in scenes}
+
+    # --- cuts: cluster consecutive hot frames, keep the peak
+    hot = [i for i in range(1, n_frames) if md[i] > MED_CUT]
+    groups: list[list[int]] = []
+    for f in hot:
+        if groups and f - groups[-1][-1] <= 4:
+            groups[-1].append(f)
+        else:
+            groups.append([f])
+
+    cuts = []
+    flashes = 0
+    for g in groups:
+        f = max(g, key=lambda i: md[i])
+        before = _median(luma, f - 10, f - 2)
+        after = _median(luma, f + 8, f + 16)
+        # A flash spikes and returns. A cut spikes and stays.
+        if abs(after - before) < 12 and abs(luma[f] - before) > 30:
+            flashes += 1
+            continue
+        jump = luma[min(n_frames - 1, f)] - luma[max(0, f - 3)]
+        kind = "branco" if jump > 45 or luma[f] > 225 else "seco"
+        cuts.append({"frame": f, "median": round(md[f], 1),
+                     "scene": round(score_at.get(f, 0.0), 3),
+                     "kind": kind})
+
+    # --- fades: accumulated luma drift with no cut inside the window
+    cut_frames = {c["frame"] for c in cuts}
+    fades = []
+    i = 0
+    while i + FADE_WINDOW < n_frames:
+        drift = luma[i + FADE_WINDOW] - luma[i]
+        inside = range(i + 1, i + FADE_WINDOW)
+        clean = (max((score_at.get(k, 0.0) for k in inside), default=0.0)
+                 < FADE_MAX_SCENE)
+        alive = (sum(ydif[k] for k in inside) / FADE_WINDOW) > FADE_FLOOR
+        blocked = any(i <= c <= i + FADE_WINDOW for c in cut_frames)
+        # A fade is monotone drift: every value sits between the endpoints.
+        # A flash spikes out of that band and must not qualify.
+        lo = min(luma[i], luma[i + FADE_WINDOW]) - FADE_TOLERANCE
+        hi = max(luma[i], luma[i + FADE_WINDOW]) + FADE_TOLERANCE
+        monotone = all(lo <= luma[k] <= hi for k in inside)
+        # A fade is monotone drift made of small steps. A flash is one big
+        # step, and it can sit exactly on a window endpoint -- so the
+        # endpoint band alone is not enough. Cap the largest single step.
+        smooth = max((ydif[k] for k in inside), default=0.0) < FADE_SMOOTH_MAX
+        if (abs(drift) > FADE_DRIFT and clean and alive
+                and monotone and smooth and not blocked):
+            fades.append({"frame": i + FADE_WINDOW // 2,
+                          "drift": round(drift, 1), "kind": "fade"})
+            i += FADE_WINDOW
+        else:
+            i += 1
+
+    # --- boundaries
+    marks = sorted([(c["frame"], c["kind"]) for c in cuts]
+                   + [(f["frame"], f"fade{f['drift']:+.0f}") for f in fades])
+    merged: list[tuple[int, str]] = []
+    for f, kind in marks:
+        if merged and f - merged[-1][0] < MERGE_GAP:
+            # fade-out + fade-in of the same join: average, keep first kind
+            merged[-1] = ((merged[-1][0] + f) // 2, merged[-1][1])
+            continue
+        merged.append((f, kind))
+
+    bounds = [0] + [f for f, _ in merged if MIN_SCENE <= f <= n_frames - MIN_SCENE] + [n_frames]
+    bounds = sorted(set(bounds))
+
+    origin = {f: k for f, k in merged}
+    scenes_out = []
+    for idx in range(len(bounds) - 1):
+        a, b = bounds[idx], bounds[idx + 1]
+        kind = origin.get(a, "inicio")
+        if kind.startswith("fade"):
+            kind = f"fade {kind[4:]}"
+        scenes_out.append({
+            "n": idx + 1,
+            "start": round(a / fps, 2),
+            "end": round(b / fps, 2),
+            "dur": round((b - a) / fps, 2),
+            "frames": [a, b],
+            "origin": kind,
+        })
+
+    return {
+        "cuts": cuts,
+        "fades": fades,
+        "scenes": scenes_out,
+        "rejected": len(hot) - len(cuts) - flashes,
+        "flashes": flashes,
+        "frames": n_frames,
+        "fps": fps,
+    }
+
+
+# --- 4. contact sheets ---------------------------------------------------
+
+def _draw_label(cell: bytearray, x: int, y: int, text: str, w: int) -> None:
+    """Burn a frame number into an RGB24 cell using the bitmap digits."""
+    pad = 3
+    box_w = (len(text) * 6 + 1) * LABEL + pad * 2
+    box_h = 7 * LABEL + pad * 2
+    for yy in range(y, min(len(cell) // (w * 3), y + box_h)):
+        for xx in range(x, min(w, x + box_w)):
+            o = (yy * w + xx) * 3
+            cell[o] = cell[o + 1] = cell[o + 2] = 0
+    cx = x + pad
+    for ch in text:
+        rows = DIGITS.get(ch)
+        if rows is None:
+            cx += 6 * LABEL
+            continue
+        for ry, row in enumerate(rows):
+            for rx, bit in enumerate(row):
+                if bit != "1":
+                    continue
+                for dy in range(LABEL):
+                    for dx in range(LABEL):
+                        px = cx + rx * LABEL + dx
+                        py = y + pad + ry * LABEL + dy
+                        if px >= w:
+                            continue
+                        o = (py * w + px) * 3
+                        cell[o] = cell[o + 1] = cell[o + 2] = 255
+        cx += 6 * LABEL
+
+
+def contact_sheet(path: Path, frames: list[int], out: Path,
+                  work: Path, cell_w: int = GRID_W, cell_h: int = GRID_H,
+                  cols: int = GRID_COLS) -> Path:
+    """One JPEG, N cells, each cell stamped with its source frame number."""
+    if not frames:
+        raise ToolError("no frames requested")
+    expr = "+".join(f"eq(n\\,{f})" for f in frames)
+    vf = (f"select='{expr}'"
+          f",scale={cell_w}:{cell_h}:force_original_aspect_ratio=decrease"
+          f",pad={cell_w}:{cell_h}:(ow-iw)/2:(oh-ih)/2")
+    raw = run([FFMPEG, "-hide_banner", "-loglevel", "error", "-i", str(path),
+               "-vf", vf, "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+
+    cell_bytes = cell_w * cell_h * 3
+    got = len(raw) // cell_bytes
+    if got < len(frames):
+        frames = frames[:got]
+    rows = (len(frames) + cols - 1) // cols
+    grid_w, grid_h = cols * cell_w, rows * cell_h
+    canvas = bytearray(grid_w * grid_h * 3)
+
+    for i, f in enumerate(frames):
+        chunk = raw[i * cell_bytes:(i + 1) * cell_bytes]
+        if len(chunk) < cell_bytes:
+            break
+        gx, gy = (i % cols) * cell_w, (i // cols) * cell_h
+        for row in range(cell_h):
+            src = row * cell_w * 3
+            dst = ((gy + row) * grid_w + gx) * 3
+            canvas[dst:dst + cell_w * 3] = chunk[src:src + cell_w * 3]
+        _draw_label(canvas, gx + 2, gy + 2, str(f), grid_w)
+
+    ppm = work / f"_grid_{out.stem}.ppm"
+    with ppm.open("wb") as fh:
+        fh.write(f"P6\n{grid_w} {grid_h}\n255\n".encode())
+        fh.write(bytes(canvas))
+    run([FFMPEG, "-hide_banner", "-loglevel", "error", "-i", str(ppm),
+         "-y", "-q:v", "3", str(out)])
+    ppm.unlink(missing_ok=True)
+    return out
+
+
+# --- 5. audio ------------------------------------------------------------
+
+def audio_slice(path: Path, meta: dict, spans: list[tuple[int, int]],
+                out_dir: Path, gain: bool = True) -> list[Path]:
+    """Cut audio by FRAME index, so sound shares the video's clock."""
+    rate = 44100
+    pcm = run([FFMPEG, "-hide_banner", "-loglevel", "error", "-i", str(path),
+               "-vn", "-ac", "1", "-ar", str(rate), "-f", "s16le", "-"])
+    sample = array.array("h")
+    sample.frombytes(pcm)
+    spf = rate / meta["fps"]
+    out_paths = []
+    for start, end in spans:
+        a = int(round(start * spf))
+        b = min(len(sample), int(round(end * spf)))
+        if b <= a:
+            continue
+        chunk = sample[a:b]
+        if gain:
+            peak = max((abs(v) for v in chunk), default=0)
+            if peak:
+                k = min(8.0, 0.72 * 32767 / peak)
+                chunk = array.array("h", (int(v * k) for v in chunk))
+        name = out_dir / f"a_{start:04d}_{end:04d}.wav"
+        with wave.open(str(name), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(rate)
+            w.writeframes(chunk.tobytes())
+        out_paths.append(name)
+    return out_paths
+
+
+# --- 6. report -----------------------------------------------------------
+
+def report_md(meta: dict, seg: dict, out_dir: Path) -> str:
+    lines = [
+        f"# {Path(meta['path']).name}",
+        "",
+        f"- frames: **{meta['frames']}**  |  fps: **{meta['fps']:g}**  "
+        f"|  {meta['duration']:.2f}s  |  {meta['width']}x{meta['height']}",
+        f"- sha256: `{meta['sha256'][:16]}...`",
+        f"- audio: {meta['audio']['codec'] if meta['audio'] else 'none'}",
+        "",
+        "## Scenes",
+        "",
+        "| # | start | end | dur | origin |",
+        "|---:|---:|---:|---:|---|",
+    ]
+    for s in seg["scenes"]:
+        lines.append(f"| {s['n']} | {s['start']:.2f} | {s['end']:.2f} "
+                     f"| {s['dur']:.2f} | {s['origin']} |")
+    lines += [
+        "",
+        f"cuts {len(seg['cuts'])} | fades {len(seg['fades'])} | "
+        f"scenes {len(seg['scenes'])} | flash rejeitado {seg['flashes']} | "
+        f"movimento rejeitado {seg['rejected']}",
+        "",
+        "## Next step (do not skip)",
+        "",
+        "The scene table above is **structure only**. It says where shots "
+        "begin and end. It does not read text, does not describe content, "
+        "and does not judge rhythm.",
+        "",
+        "Read `manifest.json`, then open the contact sheets in "
+        "`folhas/`. Every cell has its frame number burned in. Quote frame "
+        "numbers, never 'around 12 seconds'.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def manifest(meta: dict, seg: dict, out_dir: Path) -> dict:
+    """What the model must read, in what order, at what resolution."""
+    items = []
+    for s in seg["scenes"]:
+        a, b = s["frames"]
+        mid = a + max(1, (b - a) // 2)
+        sample = sorted({a + 1, mid, max(a + 1, b - 2)})
+        sample = [f for f in sample if f < b]
+        items.append({"scene": s["n"], "start": s["start"], "end": s["end"],
+                      "read_frames": sample})
+    return {
+        "source": {k: meta[k] for k in ("path", "sha256", "fps", "frames",
+                                        "duration", "width", "height")},
+        "sampling": {"note": "cells are stamped with source frame numbers",
+                     "fps_equation": "seconds = frame / fps"},
+        "scenes": items,
+        "limits": [
+            "no text reading in this pass -- read the sheets",
+            "no audio transcription in this pass",
+            "soft crossfades below FADE_DRIFT are not detected",
+        ],
+    }
+
+
+# --- CLI -----------------------------------------------------------------
+
+def cmd_scan(args) -> int:
+    require_tools()
+    src = Path(args.video).expanduser().resolve()
+    if not src.is_file():
+        raise ToolError(f"not a file: {src}")
+    out = Path(args.out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    sheets = out / "folhas"
+    sheets.mkdir(exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="vidprobe_") as tmp:
+        work = Path(tmp)
+        meta = probe(src)
+        scenes = scene_scores(src, work)
+        stats = frame_stats(src, work)
+        medians = median_diffs(src, meta)
+        seg = segment(meta["fps"], meta["frames"], scenes, stats, medians)
+
+        # metrics table, one row per frame
+        with (out / "metrics.tsv").open("w", encoding="utf-8", newline="\n") as f:
+            f.write("frame\tsec\tYAVG\tYDIF\tmedian\tscene\n")
+            sc = {n: s for n, s in scenes}
+            for i, r in enumerate(stats):
+                med = medians[i] if i < len(medians) else 0.0
+                f.write(f"{r['n']}\t{r['t']:.4f}\t{r.get('YAVG', 0):.3f}\t"
+                        f"{r.get('YDIF', 0):.3f}\t{med:.1f}\t"
+                        f"{sc.get(r['n'], 0):.4f}\n")
+
+        # one contact sheet per 30 scenes worth of cells
+        cells: list[int] = []
+        for s in seg["scenes"]:
+            a, b = s["frames"]
+            mid = a + max(1, (b - a) // 2)
+            cells += [a + 1, mid]
+        cells = [c for c in dict.fromkeys(cells) if 0 <= c < meta["frames"]]
+        if cells:
+            for i in range(0, len(cells), 28):
+                contact_sheet(src, cells[i:i + 28],
+                              sheets / f"folha_{i // 28 + 1:02d}.jpg", work,
+                              cols=GRID_COLS)
+
+    (out / "cenas.json").write_text(
+        json.dumps({"meta": meta, "segment": seg}, ensure_ascii=False, indent=2),
+        encoding="utf-8", newline="\n")
+    (out / "manifest.json").write_text(
+        json.dumps(manifest(meta, seg, out), ensure_ascii=False, indent=2),
+        encoding="utf-8", newline="\n")
+    md = report_md(meta, seg, out)
+    (out / "relatorio.md").write_text(md, encoding="utf-8", newline="\n")
+
+    print(md)
+    print(f"written: {out}")
+    return 0
+
+
+def cmd_sheet(args) -> int:
+    require_tools()
+    src = Path(args.video).expanduser().resolve()
+    out = Path(args.out).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    frames: list[int] = []
+    for part in args.frames.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-")
+            step = args.step
+            frames += list(range(int(a), int(b) + 1, step))
+        else:
+            frames.append(int(part))
+    with tempfile.TemporaryDirectory(prefix="vidprobe_") as tmp:
+        p = contact_sheet(src, frames, out, Path(tmp), cols=args.cols)
+    print(p)
+    return 0
+
+
+def cmd_audio(args) -> int:
+    require_tools()
+    src = Path(args.video).expanduser().resolve()
+    out = Path(args.out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    meta = probe(src)
+    if not meta["audio"]:
+        raise ToolError("no audio stream")
+    spans = []
+    for part in args.spans.split(","):
+        a, b = part.split("-")
+        spans.append((int(a), int(b)))
+    paths = audio_slice(src, meta, spans, out, gain=not args.no_gain)
+    for p in paths:
+        print(p)
+    return 0
+
+
+def cmd_verify(args) -> int:
+    require_tools()
+    src = Path(args.video).expanduser().resolve()
+    meta = probe(src)
+    print(json.dumps(meta, indent=2))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="vidprobe",
+        description="Deterministic video measurement. ffmpeg + stdlib only.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("scan", help="full pass: metadata, cuts, fades, scenes, sheets")
+    s.add_argument("video")
+    s.add_argument("-o", "--out", default="vidprobe_out")
+    s.set_defaults(func=cmd_scan)
+
+    s = sub.add_parser("sheet", help="contact sheet for explicit frames")
+    s.add_argument("video")
+    s.add_argument("frames", help="e.g. 0,120,500-520")
+    s.add_argument("-o", "--out", default="folha.jpg")
+    s.add_argument("--step", type=int, default=1, help="step inside a-b ranges")
+    s.add_argument("--cols", type=int, default=GRID_COLS)
+    s.set_defaults(func=cmd_sheet)
+
+    s = sub.add_parser("audio", help="slice audio by FRAME index")
+    s.add_argument("video")
+    s.add_argument("spans", help="e.g. 0-300,600-900")
+    s.add_argument("-o", "--out", default="audio")
+    s.add_argument("--no-gain", action="store_true")
+    s.set_defaults(func=cmd_audio)
+
+    s = sub.add_parser("verify", help="metadata + sha256, no decoding")
+    s.add_argument("video")
+    s.set_defaults(func=cmd_verify)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except ToolError as exc:
+        print(f"vidprobe: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
