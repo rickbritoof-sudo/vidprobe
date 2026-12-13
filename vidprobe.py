@@ -85,6 +85,31 @@ def require_tools() -> None:
         )
 
 
+_FFMPEG_MAJOR: int | None = None
+
+
+def ffmpeg_major() -> int:
+    """Major version of the ffmpeg on PATH.
+
+    `-vsync` was removed in ffmpeg 8; `-fps_mode` was added in 5.0. Neither
+    flag works across the whole range, so the version decides which one is
+    emitted. Ubuntu 22.04 still ships 4.4, which needs the old flag.
+    """
+    global _FFMPEG_MAJOR
+    if _FFMPEG_MAJOR is None:
+        out = run([FFMPEG, "-version"]).decode("utf-8", "replace")
+        m = re.search(r"ffmpeg version [nN]?(\d+)\.", out)
+        # git builds ("N-118848-...") carry no release number and are always
+        # newer than any tagged release, so they take the modern branch.
+        _FFMPEG_MAJOR = int(m.group(1)) if m else 99
+    return _FFMPEG_MAJOR
+
+
+def fps_mode_args() -> list[str]:
+    return (["-fps_mode", "passthrough"] if ffmpeg_major() >= 5
+            else ["-vsync", "0"])
+
+
 # --- 1. metadata ---------------------------------------------------------
 
 def probe(path: Path) -> dict:
@@ -191,7 +216,7 @@ def median_diffs(path: Path, meta: dict) -> list[float]:
     tw = 64
     th = max(2, int(round(tw * meta["height"] / meta["width"] / 2)) * 2)
     raw = run([FFMPEG, "-hide_banner", "-loglevel", "error", "-i", str(path),
-               "-vf", f"scale={tw}:{th},format=gray", "-fps_mode", "passthrough",
+               "-vf", f"scale={tw}:{th},format=gray", *fps_mode_args(),
                "-f", "rawvideo", "-pix_fmt", "gray", "-"])
     cell = tw * th
     n = len(raw) // cell
@@ -374,7 +399,7 @@ def contact_sheet(path: Path, frames: list[int], out: Path,
           f",scale={cell_w}:{cell_h}:force_original_aspect_ratio=decrease"
           f",pad={cell_w}:{cell_h}:(ow-iw)/2:(oh-ih)/2")
     raw = run([FFMPEG, "-hide_banner", "-loglevel", "error", "-i", str(path),
-               "-vf", vf, "-fps_mode", "passthrough",
+               "-vf", vf, *fps_mode_args(),
                "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
 
     cell_bytes = cell_w * cell_h * 3
