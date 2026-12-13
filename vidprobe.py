@@ -85,6 +85,16 @@ def require_tools() -> None:
         )
 
 
+def write_text(path: Path, text: str) -> None:
+    """Write UTF-8 with LF, on 3.9 too.
+
+    Path.write_text gained the newline argument in 3.10. Ubuntu 22.04's
+    python3.9 is still in the support matrix, so the file object does it.
+    """
+    with path.open("w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+
+
 _FFMPEG_MAJOR: int | None = None
 
 
@@ -570,14 +580,14 @@ def cmd_scan(args) -> int:
                               sheets / f"folha_{i // 28 + 1:02d}.jpg", work,
                               cols=GRID_COLS)
 
-    (out / "cenas.json").write_text(
-        json.dumps({"meta": meta, "segment": seg}, ensure_ascii=False, indent=2),
-        encoding="utf-8", newline="\n")
-    (out / "manifest.json").write_text(
-        json.dumps(manifest(meta, seg, out), ensure_ascii=False, indent=2),
-        encoding="utf-8", newline="\n")
+    write_text(out / "cenas.json",
+               json.dumps({"meta": meta, "segment": seg},
+                          ensure_ascii=False, indent=2))
+    write_text(out / "manifest.json",
+               json.dumps(manifest(meta, seg, out),
+                          ensure_ascii=False, indent=2))
     md = report_md(meta, seg, out)
-    (out / "relatorio.md").write_text(md, encoding="utf-8", newline="\n")
+    write_text(out / "relatorio.md", md)
 
     print(md)
     print(f"written: {out}")
