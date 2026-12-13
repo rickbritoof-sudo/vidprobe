@@ -9,8 +9,12 @@ vídeo seja inventada.
 python vidprobe.py scan video.mp4 -o out
 ```
 
-Requisitos: **Python 3.9+** e **ffmpeg no PATH**. Mais nada. Sem numpy,
+Requisitos: **Python 3.9+** e **ffmpeg 5.0+** no PATH. Mais nada. Sem numpy,
 sem OpenCV, sem PyAV, sem rede.
+
+```
+https://github.com/rickbritoof-sudo/vidprobe
+```
 
 ---
 

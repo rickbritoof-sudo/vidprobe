@@ -191,7 +191,7 @@ def median_diffs(path: Path, meta: dict) -> list[float]:
     tw = 64
     th = max(2, int(round(tw * meta["height"] / meta["width"] / 2)) * 2)
     raw = run([FFMPEG, "-hide_banner", "-loglevel", "error", "-i", str(path),
-               "-vf", f"scale={tw}:{th},format=gray", "-vsync", "0",
+               "-vf", f"scale={tw}:{th},format=gray", "-fps_mode", "passthrough",
                "-f", "rawvideo", "-pix_fmt", "gray", "-"])
     cell = tw * th
     n = len(raw) // cell
@@ -374,7 +374,8 @@ def contact_sheet(path: Path, frames: list[int], out: Path,
           f",scale={cell_w}:{cell_h}:force_original_aspect_ratio=decrease"
           f",pad={cell_w}:{cell_h}:(ow-iw)/2:(oh-ih)/2")
     raw = run([FFMPEG, "-hide_banner", "-loglevel", "error", "-i", str(path),
-               "-vf", vf, "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+               "-vf", vf, "-fps_mode", "passthrough",
+               "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
 
     cell_bytes = cell_w * cell_h * 3
     got = len(raw) // cell_bytes
