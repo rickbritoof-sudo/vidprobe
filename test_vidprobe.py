@@ -26,6 +26,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 CLI = HERE / "vidprobe.py"
 
+sys.path.insert(0, str(HERE))
+import vidprobe  # noqa: E402  (path set above)
+
 FPS = 30
 CLIP_SECONDS = 6
 EXPECTED_FRAMES = FPS * CLIP_SECONDS
@@ -65,6 +68,50 @@ def main() -> int:
         if not ok:
             failures.append(name + (" " + detail if detail else ""))
 
+    # --- sampling density, no ffmpeg needed -----------------------------
+    # The regression that shipped 1.0.0: two cells per scene regardless of
+    # length. A 14 s scene got two samples 7 s apart and a 0.4 s transition
+    # between them was invisible. Density must follow duration.
+    fake = [
+        {"n": 1, "frames": [0, 101]},        # 3.37 s
+        {"n": 2, "frames": [101, 520]},      # 13.97 s
+        {"n": 3, "frames": [520, 543]},      # 0.77 s
+        {"n": 4, "frames": [543, 1416]},     # 29.10 s
+    ]
+    plan = vidprobe.plan_cells(fake, FPS)
+    by = {c["scene"]: c for c in plan["scenes"]}
+
+    print("\nvidprobe sampling rules (no ffmpeg)")
+    check("14 s scene gets >= 11 cells", by[2]["cells"] >= 11,
+          f'{by[2]["cells"]} cells, {by[2]["seconds_per_cell"]} s each')
+    check("29 s scene keeps the density", by[4]["cells"] >= 24,
+          f'{by[4]["cells"]} cells, {by[4]["seconds_per_cell"]} s each')
+    check("0.8 s insert still gets both ends", by[3]["cells"] == 2,
+          f'{by[3]["cells"]} cells')
+    check("no cell stands more than 1.5 s from the next",
+          all(c["seconds_per_cell"] <= plan["step"] * 1.5
+              for c in plan["scenes"] if c["dur"] > plan["step"]),
+          f'step {plan["step"]}: '
+          + str([[c["scene"], c["seconds_per_cell"]] for c in plan["scenes"]]))
+    check("cells are sorted and unique",
+          plan["cells"] == sorted(set(plan["cells"])),
+          f'{len(plan["cells"])} cells')
+
+    # a file too long for the page budget raises the step instead of
+    # silently under-sampling; the raise must be reported
+    huge = [{"n": 1, "frames": [0, 30 * 1800]}]   # 30 minutes, one scene
+    big = vidprobe.plan_cells(huge, FPS)
+    check("long file stays inside the cell budget",
+          len(big["cells"]) <= vidprobe.SHEET_TOTAL_MAX,
+          f'{len(big["cells"])} cells, step {big["step"]} s')
+    check("raised step is reported, not hidden", big["step_raised"] is True)
+
+    dense = vidprobe.dense_windows(fake, FPS)
+    check("long scenes get a dense window", {d["scene"] for d in dense} == {2, 4},
+          str([d["scene"] for d in dense]))
+    check("short scenes do not", all(d["dur"] > vidprobe.LONG_SCENE_WARN
+                                     for d in dense))
+
     with tempfile.TemporaryDirectory(prefix="vidprobe_test_") as tmp:
         tmpdir = Path(tmp)
         clip = tmpdir / "clip.mp4"
@@ -73,8 +120,8 @@ def main() -> int:
 
         r = sh([sys.executable, str(CLI), "scan", str(clip), "-o", str(out)], cwd=tmpdir)
         if r.returncode != 0:
-            print(r.stdout.decode("utf-8", "replace"))
-            print(r.stderr.decode("utf-8", "replace"))
+            print(r.stdout.decode("utf-8", "backslashreplace"))
+            print(r.stderr.decode("utf-8", "backslashreplace"))
             raise SystemExit("scan failed")
 
         data = json.loads((out / "cenas.json").read_text(encoding="utf-8"))
@@ -115,10 +162,27 @@ def main() -> int:
               sheet.is_file() and sheet.stat().st_size > 2000,
               f"{sheet.stat().st_size if sheet.is_file() else 0} B")
 
+        # --- coverage is a reported fact, not a silent assumption
+        cov = data.get("coverage", {})
+        check("coverage recorded in cenas.json",
+              cov.get("cells", 0) >= 4 and cov.get("frames") == meta["frames"],
+              f'{cov.get("cells")} cells / {cov.get("frames")} frames')
+        check("overview density within spec",
+              cov.get("seconds_per_cell", 99) <= vidprobe.SHEET_STEP_SEC * 1.5,
+              f'{cov.get("seconds_per_cell")} s per cell')
+        man = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        check("manifest carries the coverage block",
+              "coverage" in man and man["coverage"]["cells"] == cov.get("cells"),
+              str(man.get("coverage", {}).get("cells")))
+        check("no scene claims more cells than frames",
+              all(c["cells"] <= (c["frames"][1] - c["frames"][0])
+                  for c in cov.get("scenes", [])))
+
         # --- the report must not promise what the tool cannot do
         report = (out / "relatorio.md").read_text(encoding="utf-8")
         check("report disclaims text reading",
               "does not read text" in report or "structure only" in report)
+        check("report states its own coverage", "## Coverage" in report)
 
     print()
     if failures:

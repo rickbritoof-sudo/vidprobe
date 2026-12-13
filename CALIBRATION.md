@@ -122,6 +122,50 @@ different things:
 Eight of fourteen confirmed by two algorithms that share no code. That is
 the level of confidence this skill claims, and no more.
 
+## Version 1.0.1: the field caught the same defect again
+
+A downstream agent installed the skill, ran it honestly, and wrote "não sei"
+for the whole stretch between frames 310 and 515. It was right to abstain.
+The tool had given it two overview cells for a 419-frame scene:
+
+```
+1.0.0:  16 scenes -> 32 cells -> 46 frames of blind space between
+        neighbours; the 419-frame scene had two samples 7 s apart
+1.0.1:  55 cells -> 1 cell every 0.90 s (27 frames)
+        14 s scene: 12 cells, one every 1.16 s
+```
+
+The old rule was `cells += [a + 1, mid]` -- two cells per scene, regardless
+of length. That is the same mistake as the "8-12 frames" prompt: a count
+chosen for the whole file instead of a rate applied to time.
+
+The fix samples by duration: one cell per 1.2 s of footage, minimum two per
+scene. The only cap is on the whole file (240 cells); if a file exceeds it,
+the step is raised for the whole file and the raised step is written into
+`cenas.json` and `relatorio.md`. Per-scene caps were tried and rejected:
+capping a 29 s scene at 16 cells left 1.82 s between samples, which my own
+regression test caught.
+
+Any scene over 6 s also gets `denso_NN.jpg` at 1 cell per 0.4 s, generated
+by `scan` whether or not the agent asks. The hole closes in the tool, not
+in the prompt.
+
+### What the dense sheet found
+
+The agent's blind stretch was real. With 35 dense cells the transition is
+visible:
+
+```
+frames 377-389   picture-in-picture of the box over the talking head
+frame  401       room with the box, full frame
+median 397-401   3.0 / 5.0 / 8.0 / 6.0 / 5.0   -- below MED_CUT = 11
+```
+
+No cut mark, no luma drift, no scene-score spike. The mean does jump there
+(22.9 / 27.5 / 28.2 / 27.2 / 22.1) -- the same motion that made the mean
+useless elsewhere. This is the documented crossfade limit, now visible
+instead of merely admitted.
+
 ## If your footage disagrees
 
 Thresholds are named constants at the top of `vidprobe.py`. The ones that
@@ -133,6 +177,7 @@ travel worst:
 | `FADE_DRIFT` | 28.0 | low-contrast footage fades without moving 28 units |
 | `MIN_SCENE` | 12 | cutting faster than 0.4 s per shot |
 | `FADE_SMOOTH_MAX` | 45.0 | hard-light transitions legitimately exceed one step |
+| `SHEET_STEP_SEC` | 1.2 | you need denser overviews, and accept more pages |
 
 Change one at a time and re-run `test_vidprobe.py`. If a tune breaks the
 synthetic clip, the tune is wrong.

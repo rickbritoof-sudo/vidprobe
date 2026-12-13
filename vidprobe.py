@@ -49,6 +49,17 @@ GRID_W = 162
 GRID_H = 288
 LABEL = 2             # digit scale factor for burned frame numbers
 
+# Sampling is by TIME, never by count per scene. Two cells per scene sounds
+# fair until one scene is 14 s long: those two cells then stand 7 s apart and
+# a 0.4 s transition hides between them. A 49 s file sampled this way gives
+# 32 cells, one every 46 frames -- the same blindness the tool exists to fix.
+SHEET_STEP_SEC = 1.2      # one overview cell per this many seconds
+SHEET_MIN_PER_SCENE = 2   # a 0.5 s insert still gets both ends
+SHEET_CELLS_PER_PAGE = 28 # 7 cols x 4 rows
+SHEET_TOTAL_MAX = 240     # cells for the whole file; past it the step is raised
+LONG_SCENE_WARN = 6.0     # seconds: overview alone is not enough, go dense
+DENSE_STEP_SEC = 0.4      # one cell per this many seconds in a dense pass
+
 # 5x7 bitmap digits, so labels never depend on installed fonts.
 DIGITS = {
     "0": ("01110", "10001", "10011", "10101", "11001", "10001", "01110"),
@@ -359,7 +370,12 @@ def segment(fps: float, n_frames: int,
         "cuts": cuts,
         "fades": fades,
         "scenes": scenes_out,
-        "rejected": len(hot) - len(cuts) - flashes,
+        # two different numbers, both true: how many frames crossed the
+        # threshold, and how many of those clusters were neither a cut nor a
+        # flash. Frames inside a real cut are not "rejected motion".
+        "hot_frames": len(hot),
+        "events": len(groups),
+        "rejected": max(0, len(groups) - len(cuts) - flashes),
         "flashes": flashes,
         "frames": n_frames,
         "fps": fps,
@@ -441,6 +457,80 @@ def contact_sheet(path: Path, frames: list[int], out: Path,
     return out
 
 
+def _cell_count(scenes: list[dict], fps: float, step: float,
+                lo: int) -> int:
+    total = 0
+    for s in scenes:
+        a, b = s["frames"]
+        dur = max(0, b - a) / fps if fps else 0.0
+        total += max(lo, int(-(-dur // step)) if step > 0 else lo)
+    return total
+
+
+def plan_cells(scenes: list[dict], fps: float,
+               step: float = SHEET_STEP_SEC,
+               lo: int = SHEET_MIN_PER_SCENE,
+               total_max: int = SHEET_TOTAL_MAX) -> dict:
+    """Pick overview frames by density: one cell per `step` seconds.
+
+    The count comes from duration, never from a constant per scene. A 14 s
+    scene gets twelve cells; a 0.6 s insert gets two.
+
+    The only cap is on the whole file, because pages are the expensive thing
+    and a scene cap reintroduces exactly the blindness this replaces (a 29 s
+    scene capped at 16 cells leaves 1.8 s between samples). If a file is long
+    enough to exceed `total_max` cells, the step is raised for the whole file
+    and the raised step is reported -- never silently.
+    """
+    eff = step
+    total = _cell_count(scenes, fps, eff, lo)
+    while total > total_max and eff < 120.0:
+        eff *= 1.15
+        total = _cell_count(scenes, fps, eff, lo)
+
+    cells: list[int] = []
+    per_scene: list[dict] = []
+    for s in scenes:
+        a, b = s["frames"]
+        span = max(0, b - a)
+        dur = span / fps if fps else 0.0
+        want = int(-(-dur // eff)) if eff > 0 else lo
+        want = max(lo, min(want, max(lo, span)))
+        picks: list[int] = []
+        for k in range(want):
+            f = a + int(round(k * span / max(1, want)))
+            f = min(f, max(a, b - 1))
+            if f not in picks:
+                picks.append(f)
+        per_scene.append({"scene": s["n"], "frames": [a, b],
+                          "dur": round(dur, 2), "cells": len(picks),
+                          "seconds_per_cell": round(dur / len(picks), 2)
+                          if picks else None,
+                          "pick": picks})
+        for f in picks:
+            if f not in cells:
+                cells.append(f)
+    return {"cells": cells, "scenes": per_scene,
+            "step": round(eff, 2), "step_raised": eff > step}
+
+
+def dense_windows(scenes: list[dict], fps: float,
+                  threshold: float = LONG_SCENE_WARN,
+                  step: float = DENSE_STEP_SEC) -> list[dict]:
+    """Scenes long enough that the overview cannot be trusted alone."""
+    out = []
+    for s in scenes:
+        a, b = s["frames"]
+        dur = (b - a) / fps if fps else 0.0
+        if dur <= threshold:
+            continue
+        want = max(2, int(-(-dur // step)))
+        out.append({"scene": s["n"], "frames": [a, b], "dur": round(dur, 2),
+                    "cells": want, "step_sec": step,
+                    "cmd": f"{a}-{b}"})
+    return out
+
+
 # --- 5. audio ------------------------------------------------------------
 
 def audio_slice(path: Path, meta: dict, spans: list[tuple[int, int]],
@@ -476,7 +566,8 @@ def audio_slice(path: Path, meta: dict, spans: list[tuple[int, int]],
 
 # --- 6. report -----------------------------------------------------------
 
-def report_md(meta: dict, seg: dict, out_dir: Path) -> str:
+def report_md(meta: dict, seg: dict, out_dir: Path,
+              cov: dict | None = None) -> str:
     lines = [
         f"# {Path(meta['path']).name}",
         "",
@@ -487,18 +578,57 @@ def report_md(meta: dict, seg: dict, out_dir: Path) -> str:
         "",
         "## Scenes",
         "",
-        "| # | start | end | dur | origin |",
-        "|---:|---:|---:|---:|---|",
+        "| # | start | end | dur | origin | cells |",
+        "|---:|---:|---:|---:|---|---:|",
     ]
+    cells_by_scene = {c["scene"]: c for c in (cov or {}).get("scenes", [])}
     for s in seg["scenes"]:
+        c = cells_by_scene.get(s["n"])
+        n = c["cells"] if c else "-"
         lines.append(f"| {s['n']} | {s['start']:.2f} | {s['end']:.2f} "
-                     f"| {s['dur']:.2f} | {s['origin']} |")
+                     f"| {s['dur']:.2f} | {s['origin']} | {n} |")
     lines += [
         "",
         f"cuts {len(seg['cuts'])} | fades {len(seg['fades'])} | "
-        f"scenes {len(seg['scenes'])} | flash rejeitado {seg['flashes']} | "
-        f"movimento rejeitado {seg['rejected']}",
+        f"scenes {len(seg['scenes'])} | flash rejeitado {seg['flashes']}",
+        f"frames acima do limiar {seg.get('hot_frames', '-')} em "
+        f"{seg.get('events', '-')} eventos | movimento rejeitado "
+        f"{seg['rejected']} | cells {cov['cells'] if cov else '-'}",
         "",
+    ]
+
+    if cov:
+        spc = cov.get("seconds_per_cell")
+        lines += [
+            "## Coverage",
+            "",
+            f"{cov['cells']} overview cells for {cov['frames']} frames "
+            f"-- **1 cell every {spc:.2f} s**.",
+            "",
+        ]
+        worst = cov.get("longest_scene")
+        if worst:
+            lines.append(
+                f"Longest scene: **#{worst['scene']}**, {worst['dur']:.2f} s, "
+                f"{worst['cells']} cells, one every "
+                f"{worst['seconds_per_cell']:.2f} s.")
+            lines.append("")
+        if cov.get("dense"):
+            lines += [
+                f"Scenes over {LONG_SCENE_WARN:g} s get their own dense sheet "
+                f"at 1 cell every {DENSE_STEP_SEC:g} s. Overview alone is a "
+                "sample, not a reading:",
+                "",
+            ]
+            for d in cov["dense"]:
+                pages = ", ".join(f"`{p}`" for p in
+                                  d.get("sheets", [f"folhas/denso_{d['scene']:02d}.jpg"]))
+                lines.append(
+                    f"- scene {d['scene']}: {d['frames'][0]}-{d['frames'][1]} "
+                    f"({d['dur']:.2f} s, {d['cells']} cells) -> {pages}")
+            lines.append("")
+
+    lines += [
         "## Next step (do not skip)",
         "",
         "The scene table above is **structure only**. It says where shots "
@@ -513,21 +643,27 @@ def report_md(meta: dict, seg: dict, out_dir: Path) -> str:
     return "\n".join(lines)
 
 
-def manifest(meta: dict, seg: dict, out_dir: Path) -> dict:
+def manifest(meta: dict, seg: dict, out_dir: Path,
+             cov: dict | None = None) -> dict:
     """What the model must read, in what order, at what resolution."""
+    by_scene = {c["scene"]: c for c in (cov or {}).get("scenes", [])}
     items = []
     for s in seg["scenes"]:
-        a, b = s["frames"]
-        mid = a + max(1, (b - a) // 2)
-        sample = sorted({a + 1, mid, max(a + 1, b - 2)})
-        sample = [f for f in sample if f < b]
+        c = by_scene.get(s["n"], {})
         items.append({"scene": s["n"], "start": s["start"], "end": s["end"],
-                      "read_frames": sample})
-    return {
+                      "dur": s["dur"],
+                      "read_frames": c.get("pick", []),
+                      "seconds_per_cell": c.get("seconds_per_cell")})
+    out = {
         "source": {k: meta[k] for k in ("path", "sha256", "fps", "frames",
                                         "duration", "width", "height")},
-        "sampling": {"note": "cells are stamped with source frame numbers",
-                     "fps_equation": "seconds = frame / fps"},
+        "sampling": {
+            "note": "cells are stamped with source frame numbers",
+            "fps_equation": "seconds = frame / fps",
+            "rule": (f"one overview cell per {SHEET_STEP_SEC:g} s of footage, "
+                     f"min {SHEET_MIN_PER_SCENE} per scene, whole-file budget "
+                     f"{SHEET_TOTAL_MAX}"),
+        },
         "scenes": items,
         "limits": [
             "no text reading in this pass -- read the sheets",
@@ -535,6 +671,23 @@ def manifest(meta: dict, seg: dict, out_dir: Path) -> dict:
             "soft crossfades below FADE_DRIFT are not detected",
         ],
     }
+    if cov:
+        out["coverage"] = {
+            "frames": cov["frames"],
+            "cells": cov["cells"],
+            "seconds_per_cell": cov["seconds_per_cell"],
+            "longest_scene": cov.get("longest_scene"),
+            "dense_sheets": [
+                {"scene": d["scene"], "frames": d["frames"],
+                 "sheet": d.get("sheets", [f"folhas/denso_{d['scene']:02d}.jpg"])[0]}
+                for d in cov.get("dense", [])
+            ],
+        }
+        out["limits"].append(
+            "an overview cell is a sample; scenes over "
+            f"{LONG_SCENE_WARN:g} s have a dense sheet -- open it"
+        )
+    return out
 
 
 # --- CLI -----------------------------------------------------------------
@@ -567,26 +720,53 @@ def cmd_scan(args) -> int:
                         f"{r.get('YDIF', 0):.3f}\t{med:.1f}\t"
                         f"{sc.get(r['n'], 0):.4f}\n")
 
-        # one contact sheet per 30 scenes worth of cells
-        cells: list[int] = []
-        for s in seg["scenes"]:
-            a, b = s["frames"]
-            mid = a + max(1, (b - a) // 2)
-            cells += [a + 1, mid]
-        cells = [c for c in dict.fromkeys(cells) if 0 <= c < meta["frames"]]
-        if cells:
-            for i in range(0, len(cells), 28):
-                contact_sheet(src, cells[i:i + 28],
-                              sheets / f"folha_{i // 28 + 1:02d}.jpg", work,
-                              cols=GRID_COLS)
+        # overview cells: density, not a fixed count per scene
+        plan = plan_cells(seg["scenes"], meta["fps"])
+        cells = [c for c in plan["cells"] if 0 <= c < meta["frames"]]
+        for i in range(0, len(cells), SHEET_CELLS_PER_PAGE):
+            contact_sheet(src, cells[i:i + SHEET_CELLS_PER_PAGE],
+                          sheets / f"folha_{i // SHEET_CELLS_PER_PAGE + 1:02d}.jpg",
+                          work, cols=GRID_COLS)
+
+        # the blind spot closes here, not in the prompt: any scene long
+        # enough for two overview cells to straddle a transition gets its
+        # own densely sampled sheet, generated whether or not anyone asks.
+        dense = dense_windows(seg["scenes"], meta["fps"])
+        for d in dense:
+            a, b = d["frames"]
+            step = max(1, int(round(DENSE_STEP_SEC * meta["fps"])))
+            frames = list(range(a, b, step)) or [a]
+            pages = [frames[i:i + SHEET_CELLS_PER_PAGE]
+                     for i in range(0, len(frames), SHEET_CELLS_PER_PAGE)]
+            for pno, page in enumerate(pages, 1):
+                suffix = f"_{chr(96 + pno)}" if len(pages) > 1 else ""
+                contact_sheet(src, page,
+                              sheets / f"denso_{d['scene']:02d}{suffix}.jpg",
+                              work, cols=GRID_COLS)
+            d["sheets"] = [f"folhas/denso_{d['scene']:02d}"
+                           + (f"_{chr(96 + i)}" if len(pages) > 1 else "")
+                           + ".jpg" for i in range(1, len(pages) + 1)]
+
+        cov = {
+            "frames": meta["frames"],
+            "cells": len(cells),
+            "step": plan["step"],
+            "step_raised": plan["step_raised"],
+            "seconds_per_cell": round(
+                (meta["frames"] / meta["fps"]) / max(1, len(cells)), 2),
+            "scenes": plan["scenes"],
+            "dense": dense,
+        }
+        if plan["scenes"]:
+            cov["longest_scene"] = max(plan["scenes"], key=lambda c: c["dur"])
 
     write_text(out / "cenas.json",
-               json.dumps({"meta": meta, "segment": seg},
+               json.dumps({"meta": meta, "segment": seg, "coverage": cov},
                           ensure_ascii=False, indent=2))
     write_text(out / "manifest.json",
-               json.dumps(manifest(meta, seg, out),
+               json.dumps(manifest(meta, seg, out, cov),
                           ensure_ascii=False, indent=2))
-    md = report_md(meta, seg, out)
+    md = report_md(meta, seg, out, cov)
     write_text(out / "relatorio.md", md)
 
     print(md)

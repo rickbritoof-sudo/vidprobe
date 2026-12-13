@@ -95,6 +95,7 @@ out/cenas.json      metadados + segmentação completa
 out/metrics.tsv     uma linha por frame: YAVG, YDIF, median, scene
 out/manifest.json   o que o modelo deve ler, e em que ordem
 out/folhas/*.jpg    folhas com o número do frame queimado
+out/folhas/denso_NN.jpg  folha densa das cenas com mais de 6 s
 ```
 
 ---
@@ -106,6 +107,25 @@ out/folhas/*.jpg    folhas com o número do frame queimado
 - **Não entende conteúdo.** Sabe onde os planos mudam, não o que está neles.
 - **Não apanha crossfades suaves** entre texturas parecidas. Está na
   lista de limites, não escondido.
+
+---
+
+## 1.0.1 — a correção que veio do campo
+
+A 1.0.0 dava **duas células por cena**, qualquer que fosse o comprimento.
+Num vídeo de 49 s: 32 células, 46 frames entre vizinhas, e uma cena de 14 s
+com duas amostras a 7 s de distância. Um agente que a usou escreveu "não sei"
+para metade do vídeo — com razão, não havia nada para olhar.
+
+A 1.0.1 amostra por **tempo**: 1 célula por 1,2 s, mínimo 2 por cena. No
+mesmo ficheiro são **55 células, 1 por 0,90 s**. Cenas com mais de 6 s recebem
+uma folha densa a 1 célula por 0,4 s, gerada pelo `scan` — não depende de o
+agente se lembrar de pedir. A folha densa revelou uma transição entre os
+frames 389 e 401 que a mediana não marca (3–8, limiar 11).
+
+Tempo de execução no ficheiro de teste: **19,8 s** (era 13,2 s; as folhas
+densas custam ~6,6 s). O teste passa a verificar também a densidade — com
+funções puras, sem ffmpeg.
 
 ---
 
