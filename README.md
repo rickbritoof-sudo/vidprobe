@@ -58,6 +58,15 @@ New-Item -ItemType Directory -Force -Path $dst | Out-Null
 Copy-Item .\* -Destination $dst -Recurse -Force
 ```
 
+### Linux / macOS
+
+```bash
+# skill global (OpenCode); para projecto, troca o destino por
+# .agents/skills/vidprobe dentro do repositório
+dst="$HOME/.config/opencode/skills/vidprobe"
+mkdir -p "$dst" && cp -R ./* "$dst"/
+```
+
 ### 3. Sem skill nenhuma
 
 O script funciona sozinho. Um agente que saiba correr comandos usa-o:
@@ -73,6 +82,10 @@ python vidprobe.py scan video.mp4 -o out
 ```bash
 # passagem completa: metadados, cortes, fades, cenas, folhas
 python vidprobe.py scan video.mp4 -o out
+
+# limiares de tempo são SEGUNDOS desde a 1.0.4 (--min-scene 0.4, não 12;
+# antes eram contagens de frames calibradas a 30 fps)
+python vidprobe.py scan video.mp4 -o out --min-scene 0.4 --merge-gap 0.5
 
 # folha de contacto de frames à escolha
 python vidprobe.py sheet video.mp4 519-534 -o out/detalhe.jpg
@@ -92,7 +105,6 @@ Saída:
 ```
 out/relatorio.md    tabela de cenas em segundos decimais
 out/cenas.json      metadados + segmentação completa
-out/metrics.tsv     uma linha por frame: YAVG, YDIF, median, scene
 out/manifest.json   o que o modelo deve ler, e em que ordem
 out/folhas/*.jpg              folhas gerais
 out/folhas/denso_NN.jpg       folha densa das cenas com mais de 6 s
@@ -142,6 +154,42 @@ Três regras importadas e medidas:
 Custo: as folhas passaram a ser descodificadas **numa única passagem** (`contact_sheets_batch`). A corrida que demorava 161,6 s com 10 folhas passou a **44,5 s**.
 
 ---
+
+## 1.0.3 — correções de revisão
+
+- `scene_scores` indexava pelo número de frame **depois** do `select`
+  (o ffmpeg renumera o que sobrevive); agora o frame de origem vem do
+  `pts_time`. Scores estavam colados nos frames errados.
+- `probe` sobrevive a `r_frame_rate 0/0` (fallback `avg_frame_rate`),
+  avisa VFR e `start_time` deslocado, respeita rotação de telemóvel
+  (largura/altura de exibição) e ignora `attached_pic`.
+- `sheet`/`audio`: entrada validada, ordenada e deduplicada; frame
+  além do fim e spans invertidos são erro limpo (exit 2), sem
+  traceback e sem folha com rótulos deslocados.
+- `median_diffs` e `audio_slice` em streaming: ficheiro longo já não
+  entra inteiro em RAM.
+- Limiares ajustáveis no `scan` (`--med-cut`, `--min-scene`,
+  `--merge-gap`, `--fade-window`, `--fade-drift`, `--local-suspect`);
+  o que foi usado fica registado em `cenas.json`.
+- Artefactos levam só o nome do ficheiro, não o caminho absoluto.
+
+## 1.0.4 — limiares em tempo, não em frames
+
+`MIN_SCENE`, `MERGE_GAP`, `FADE_WINDOW` e `SUSPECT_MIN` nasceram como
+contagens de frames no clipe de calibração a 30 fps (12 / 15 / 15 / 6).
+Como contagens, mudavam pela metade a 60 fps e esticavam a 24. Agora
+são segundos — `MIN_SCENE_SEC` 0,4 · `MERGE_GAP_SEC` 0,5 ·
+`FADE_WINDOW_SEC` 0,5 · `SUSPECT_MIN_SEC` 0,2 — convertidos por vídeo
+(arredonda meio para cima, mínimo 1 frame). A 30 fps, e em NTSC
+30000/1001, os frames efetivos são exatamente os calibrados; a 24 fps
+são 10 / 12 / 12 / 5 e a 60 fps 24 / 30 / 30 / 12.
+
+- **Quebra de compatibilidade:** as flags mantiveram o nome e mudaram
+  de unidade. `--min-scene 12` significava 12 frames e agora significa
+  12 segundos; o equivalente é `--min-scene 0.4`. Idem `--merge-gap` e
+  `--fade-window`. Nova flag `--suspect-min` (segundos).
+- `thresholds` no `cenas.json` regista os segundos (`*_SEC`) e
+  `effective_frames`, os frames que eles significaram na taxa do vídeo.
 
 ## Sobre reprodutibilidade
 

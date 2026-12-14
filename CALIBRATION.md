@@ -187,7 +187,9 @@ and the 543 cut become legible.
 **3. A local change is worth naming even when the global median is quiet.**
 The 64 px frame is split into 4×4 tiles. The hottest tile per frame is
 reported as `local` / `tile`; six consecutive frames on the same tile above
-11 become a `suspect`, never a cut. Four suspects on the calibration file:
+11 become a `suspect`, never a cut. (Since 1.0.4 that run length is
+`SUSPECT_MIN_SEC = 0.2` s — the same six frames at this file's 30 fps,
+scaled by time at other rates.) Four suspects on the calibration file:
 
 ```
 frames 233-239   tile 8   local 30   median 1
@@ -215,10 +217,21 @@ travel worst:
 |---|---:|---|
 | `MED_CUT` | 11.0 | grain, noise, or heavy compression raises the median floor |
 | `FADE_DRIFT` | 28.0 | low-contrast footage fades without moving 28 units |
-| `MIN_SCENE` | 12 | cutting faster than 0.4 s per shot |
+| `MIN_SCENE_SEC` | 0.4 | cutting faster than 0.4 s per shot |
 | `FADE_SMOOTH_MAX` | 45.0 | hard-light transitions legitimately exceed one step |
 | `SHEET_STEP_SEC` | 1.2 | you need denser overviews, and accept more pages |
 | `LOCAL_SUSPECT` | 11.0 | insets and punch-ins stop registering, or hands start |
 
 Change one at a time and re-run `test_vidprobe.py`. If a tune breaks the
 synthetic clip, the tune is wrong.
+
+**Time thresholds (1.0.4).** `MIN_SCENE`, `MERGE_GAP`, `FADE_WINDOW` and
+`SUSPECT_MIN` were born as frame counts on this 30 fps file
+(12 / 15 / 15 / 6 frames). Left as counts, they silently halved at
+60 fps and stretched at 24. They are now seconds — `MIN_SCENE_SEC`
+0.4, `MERGE_GAP_SEC` 0.5, `FADE_WINDOW_SEC` 0.5, `SUSPECT_MIN_SEC` 0.2 —
+converted per video with round-half-up (`frames_for`). At 30 fps, and
+at NTSC 30000/1001, the effective counts are the calibrated integers
+exactly, so every number in this file still reproduces. At 24 fps they
+are 10 / 12 / 12 / 5 frames; at 60 fps, 24 / 30 / 30 / 12. The CLI
+flags kept their names and changed unit: `--min-scene 0.4`, not `12`.

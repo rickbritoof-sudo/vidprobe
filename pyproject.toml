@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vidprobe"
-version = "1.0.2"
+version = "1.0.4"
 description = "Deterministic video measurement for agents: frame-accurate shot boundaries, cut/flash/fade separation, verifiable contact sheets."
 readme = "README.md"
 requires-python = ">=3.9"
